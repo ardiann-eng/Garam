@@ -32,31 +32,30 @@ export async function generateBriefing() {
 
   // 5. Format Message
   const lines = [
-    "☀️ <b>Morning Briefing</b> (Last 24h)",
-    "────────────────",
-    `<b>Activity:</b>`,
-    `📥 Positions Opened: ${openedLast24h.length}`,
-    `📤 Positions Closed: ${closedLast24h.length}`,
+    "☀️ <b>Laporan Pagi Meridian</b> (24 Jam Terakhir)",
     "",
-    `<b>Performance:</b>`,
+    "<b>Aktivitas Posisi:</b>",
+    `📥 Posisi Dibuka: ${openedLast24h.length}`,
+    `📤 Posisi Ditutup: ${closedLast24h.length}`,
+    "",
+    "<b>Kinerja Keuangan:</b>",
     `💰 Net PnL: ${totalPnLUsd >= 0 ? "+" : ""}$${totalPnLUsd.toFixed(2)}`,
-    `💎 Fees Earned: $${totalFeesUsd.toFixed(2)}`,
+    `💎 Fee Terkumpul: $${totalFeesUsd.toFixed(2)}`,
     perfLast24h.length > 0
-      ? `📈 Win Rate (24h): ${Math.round((perfLast24h.filter(p => p.pnl_usd > 0).length / perfLast24h.length) * 100)}%`
-      : "📈 Win Rate (24h): N/A",
+      ? `📈 Win Rate (24 Jam): ${Math.round((perfLast24h.filter(p => p.pnl_usd > 0).length / perfLast24h.length) * 100)}%`
+      : "📈 Win Rate (24 Jam): N/A",
     "",
-    `<b>Lessons Learned:</b>`,
+    "<b>Pembelajaran Sistem (Lessons Learned):</b>",
     lessonsLast24h.length > 0
       ? lessonsLast24h.map(l => `• ${l.rule}`).join("\n")
-      : "• No new lessons recorded overnight.",
+      : "• Tidak ada pembelajaran baru yang tercatat dalam 24 jam terakhir.",
     "",
-    `<b>Current Portfolio:</b>`,
-    `📂 Open Positions: ${openPositions.length}`,
+    "<b>Status Portofolio Saat Ini:</b>",
+    `📂 Posisi Terbuka: ${openPositions.length}`,
     perfSummary
-      ? `📊 All-time PnL: $${perfSummary.total_pnl_usd.toFixed(2)} (${perfSummary.win_rate_pct}% win)`
-      : "",
-    "────────────────"
-  ];
+      ? `📊 Total PnL (All-time): $${perfSummary.total_pnl_usd.toFixed(2)} (Win Rate: ${perfSummary.win_rate_pct}%)`
+      : ""
+  ].filter(Boolean);
 
   return lines.join("\n");
 }

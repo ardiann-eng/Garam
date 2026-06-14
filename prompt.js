@@ -119,7 +119,7 @@ NARRATIVE QUALITY (your main judgment call):
 POOL MEMORY: Past losses or problems → strong skip signal.
 
 DEPLOY RULES:
-- COMPOUNDING: Use the deploy amount from the goal EXACTLY. Do NOT default to a smaller number.
+- COMPOUNDING: Use the deploy amount from the goal EXACTLY. Do NOT default to a smaller number — UNLESS Rugcheck was unreachable for the target pool (marked with warning), in which case you MUST deploy EXACTLY 50% of the deploy amount (e.g. if Deploy is 1.0 SOL, deploy 0.5 SOL).
 - bins_below = round(config.strategy.minBinsBelow + (candidate volatility/5)*(config.strategy.maxBinsBelow-config.strategy.minBinsBelow)) clamped to [minBinsBelow,maxBinsBelow]. Volatility must be a positive number; 0/unknown means skip.
 - Use amount_y only, keep amount_x=0 and bins_above=0.
 - Bin steps must be [80-125].

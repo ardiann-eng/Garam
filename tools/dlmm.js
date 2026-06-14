@@ -7,7 +7,7 @@ import {
   Transaction,
   TransactionInstruction,
   VersionedTransaction,
-  sendAndConfirmTransaction,
+  ComputeBudgetProgram,
 } from "@solana/web3.js";
 import BN from "bn.js";
 import bs58 from "bs58";
@@ -1439,6 +1439,273 @@ export async function searchPools({ query, limit = 10 }) {
       token_y: { symbol: p.mint_y_symbol ?? p.token_y?.symbol, mint: p.mint_y ?? p.token_y?.address },
     })),
   };
+}
+
+// ─── Dynamic Priority Fees & Jito Bundle Sender (Production-Hardened) ─────
+
+const COMPUTE_BUDGET_PROGRAM_ID = "ComputeBudget111111111111111111111111111111";
+
+/**
+ * Remove all existing ComputeBudgetProgram instructions from a legacy Transaction.
+ * This prevents duplicate compute budget instructions when we prepend our own.
+ */
+function stripComputeBudgetInstructions(transaction) {
+  transaction.instructions = transaction.instructions.filter(
+    (ix) => ix.programId.toBase58() !== COMPUTE_BUDGET_PROGRAM_ID
+  );
+}
+
+/**
+ * Extract all unique account keys from a legacy Transaction's instructions.
+ * Used for Helius priority fee estimation to get accurate per-account fees.
+ */
+function extractAccountKeys(transaction) {
+  const keys = new Set();
+  for (const ix of transaction.instructions) {
+    keys.add(ix.programId.toBase58());
+    for (const meta of ix.keys) {
+      keys.add(meta.pubkey.toBase58());
+    }
+  }
+  return [...keys];
+}
+
+/**
+ * Fetch dynamic priority fee from Helius RPC.
+ * Optionally includes account keys for more accurate estimation.
+ * Clamps result between 10,000 and 1,000,000 microLamports/CU.
+ */
+async function getDynamicPriorityFee(connection, accountKeys = []) {
+  const fallback = parseInt(process.env.PRIORITY_FEE_MICROLAMPORTS || "50000", 10) || 50000;
+  try {
+    const url = process.env.RPC_URL || connection.rpcEndpoint || connection._rpcEndpoint;
+    const params = [{ options: { recommended: true } }];
+    if (accountKeys.length > 0) {
+      params[0].accountKeys = accountKeys;
+    }
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: "helius-fee",
+        method: "getPriorityFeeEstimate",
+        params,
+      }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const json = await response.json();
+    if (json.error) throw new Error(json.error.message || JSON.stringify(json.error));
+    const fee = json.result?.priorityFeeEstimate;
+    if (fee != null && Number.isFinite(fee)) {
+      const parsedFee = Math.round(fee);
+      const clampedFee = Math.min(Math.max(parsedFee, 10000), 1000000);
+      log("priority_fee", `Dynamic priority fee: ${clampedFee} µLamports/CU (Helius recommended: ${parsedFee}, accounts: ${accountKeys.length})`);
+      return clampedFee;
+    }
+  } catch (e) {
+    log("priority_fee_warn", `Failed to get dynamic priority fee: ${e.message}. Using fallback ${fallback} µLamports/CU.`);
+  }
+  return fallback;
+}
+
+/**
+ * Extract signature from a signed transaction (legacy or versioned).
+ */
+function getTxSignature(tx) {
+  if (tx instanceof VersionedTransaction) {
+    return tx.signatures?.[0] ? bs58.encode(tx.signatures[0]) : null;
+  }
+  const sigBuffer = tx.signature || (tx.signatures && tx.signatures[0] && tx.signatures[0].signature);
+  return sigBuffer ? bs58.encode(sigBuffer) : null;
+}
+
+// Deduplicated Jito tip accounts (unique, verified addresses)
+const JITO_TIP_ACCOUNTS = [
+  "96gYZGLnJYVFmbjzopPSU6QiEV5fGqZNyN9nmNhvrZU5",
+  "HFqU5x63VTqvQss8hp11i4bVqkfRtQ3NurdFp2LHTDso",
+  "Cw8CFyM9KHt8GMA3b1cGRbE2gEZFdDBze9v1jfRqkaFY",
+  "ADaUMid9yfUytqMBgopwjb2DTLSbKMfaSxPAFnLzJRQi",
+  "DfXygSm4jCyNCybVYYK6DwvWqjKee8pbDmJGcLWNDXjh",
+  "ADuUkR4vqLGMrBfyKAvUvXnoZ8htVxoYFAmZ7MaB6qyS",
+  "DttWaMuVvTiDuNxVRCjEkng4PGjXMSHLAbEa4VkGenah",
+  "3AVi9Tg9Uo68tJfuvoKvqKNWKkC5wPdSSdeBnizKZ6jT",
+];
+
+/**
+ * Production-hardened sendAndConfirmTransaction.
+ *
+ * Features:
+ * - VersionedTransaction detection → explicit error
+ * - Signer validation (non-empty array, fee payer preservation)
+ * - Strip existing ComputeBudget instructions to avoid duplicates
+ * - Env-configurable compute unit limit and skip preflight
+ * - Account-key-based Helius dynamic fee estimation
+ * - Jito bundle with base64 encoding and tip clamping
+ * - No-tip fallback: rebuilds tx without tip when Jito fails
+ * - Clean timeout error on blockhash expiry
+ */
+async function sendAndConfirmTransaction(connection, transaction, signers, options) {
+  // ─── Type Validation ───────────────────────────────────────────
+  if (transaction instanceof VersionedTransaction) {
+    throw new Error(
+      "VersionedTransaction is not supported by this sendAndConfirmTransaction wrapper. " +
+      "VersionedTransaction cannot have ComputeBudget instructions injected safely without " +
+      "decompiling Address Lookup Tables. Use a VersionedTransaction-compatible dispatcher."
+    );
+  }
+  if (!(transaction instanceof Transaction)) {
+    throw new Error(
+      `sendAndConfirmTransaction received unexpected type: ${typeof transaction}. ` +
+      `Expected a legacy Transaction instance.`
+    );
+  }
+
+  // ─── Signer Validation ─────────────────────────────────────────
+  if (!Array.isArray(signers) || signers.length === 0) {
+    throw new Error("sendAndConfirmTransaction requires at least one signer.");
+  }
+  for (let i = 0; i < signers.length; i++) {
+    if (!signers[i]?.publicKey || typeof signers[i].publicKey.toBase58 !== "function") {
+      throw new Error(`signers[${i}] is not a valid Keypair (missing publicKey).`);
+    }
+  }
+
+  // ─── Strip Existing Compute Budget Instructions ────────────────
+  stripComputeBudgetInstructions(transaction);
+
+  // ─── Extract Account Keys for Fee Estimation ───────────────────
+  const accountKeys = extractAccountKeys(transaction);
+  const microLamports = await getDynamicPriorityFee(connection, accountKeys);
+  const computeUnitLimit = parseInt(process.env.COMPUTE_UNIT_LIMIT || "600000", 10) || 600000;
+
+  // ─── Jito Configuration ────────────────────────────────────────
+  const jitoEnabled = process.env.JITO_TIPPING_ENABLED === "true";
+  const jitoFallbackToRpc = process.env.JITO_FALLBACK_TO_RPC !== "false"; // default true
+  const jitoMaxTipSol = parseFloat(process.env.JITO_MAX_TIP_SOL || "0.01");
+  const jitoTipSolRaw = parseFloat(process.env.JITO_TIP_AMOUNT_SOL || "0.001");
+  const jitoTipSol = Math.min(Math.max(jitoTipSolRaw, 0), jitoMaxTipSol);
+
+  // ─── Preserve Fee Payer ────────────────────────────────────────
+  const feePayer = transaction.feePayer || signers[0].publicKey;
+
+  const isDryRun = process.env.DRY_RUN === "true";
+  const skipPreflight = process.env.SKIP_PREFLIGHT
+    ? process.env.SKIP_PREFLIGHT !== "false"
+    : !isDryRun;
+
+  /**
+   * Build a fresh Transaction with compute budget + optional Jito tip.
+   * Returns { tx, tipped } where `tipped` indicates if a Jito tip was included.
+   */
+  async function buildTx(includeTip) {
+    const tx = new Transaction();
+    // Prepend compute budget instructions at the beginning
+    tx.add(ComputeBudgetProgram.setComputeUnitLimit({ units: computeUnitLimit }));
+    tx.add(ComputeBudgetProgram.setComputeUnitPrice({ microLamports: Math.round(microLamports) }));
+
+    let tipped = false;
+    if (includeTip && jitoEnabled && jitoTipSol > 0) {
+      const tipAccount = JITO_TIP_ACCOUNTS[Math.floor(Math.random() * JITO_TIP_ACCOUNTS.length)];
+      const tipAmountLamports = Math.floor(jitoTipSol * 1e9);
+      log("jito", `Adding Jito tip: ${jitoTipSol} SOL (clamped max ${jitoMaxTipSol}) → ${tipAccount.slice(0, 8)}…`);
+      tx.add(SystemProgram.transfer({
+        fromPubkey: feePayer,
+        toPubkey: new PublicKey(tipAccount),
+        lamports: tipAmountLamports,
+      }));
+      tipped = true;
+    }
+
+    // Append original instructions (compute budget already stripped)
+    tx.add(...transaction.instructions);
+
+    const latestBlockhash = await connection.getLatestBlockhash("confirmed");
+    tx.recentBlockhash = latestBlockhash.blockhash;
+    tx.feePayer = feePayer;
+    tx.sign(...signers);
+
+    return { tx, tipped, latestBlockhash };
+  }
+
+  // ─── Attempt 1: Jito Bundle (if enabled) ───────────────────────
+  if (jitoEnabled && jitoTipSol > 0) {
+    try {
+      const { tx: tippedTx, latestBlockhash } = await buildTx(true);
+      const serialized = tippedTx.serialize();
+      const txBase64 = Buffer.from(serialized).toString("base64");
+      const signature = getTxSignature(tippedTx);
+
+      log("jito", `Sending via Jito Bundle (sig: ${signature?.slice(0, 12)}…)`);
+
+      const response = await fetch("https://mainnet.block-engine.jito.wtf/api/v1/bundles", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "sendBundle",
+          params: [[txBase64], { encoding: "base64" }],
+        }),
+        signal: AbortSignal.timeout(10000),
+      });
+
+      if (!response.ok) {
+        throw new Error(`Jito HTTP ${response.status}`);
+      }
+
+      const resJson = await response.json();
+      if (resJson.error) {
+        throw new Error(`Jito RPC: ${JSON.stringify(resJson.error)}`);
+      }
+
+      log("jito", `Bundle accepted. ID: ${resJson.result}. Confirming…`);
+
+      const confirmation = await connection.confirmTransaction({
+        signature,
+        blockhash: latestBlockhash.blockhash,
+        lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+      }, "confirmed");
+
+      if (confirmation.value.err) {
+        throw new Error(`Jito tx failed on-chain: ${JSON.stringify(confirmation.value.err)}`);
+      }
+
+      log("jito", `✓ Confirmed via Jito! Signature: ${signature}`);
+      return signature;
+    } catch (e) {
+      if (!jitoFallbackToRpc) {
+        throw new Error(`Jito bundle failed and JITO_FALLBACK_TO_RPC=false: ${e.message}`);
+      }
+      log("jito_warn", `Jito bundle failed: ${e.message}. Rebuilding tx WITHOUT tip for RPC fallback…`);
+    }
+  }
+
+  // ─── Attempt 2: Standard RPC (no Jito tip) ─────────────────────
+  const { tx: rpcTx, latestBlockhash } = await buildTx(false);
+  const serialized = rpcTx.serialize();
+  const signature = getTxSignature(rpcTx);
+
+  log("rpc", `Sending via RPC (fee: ${microLamports} µLamports/CU, CU: ${computeUnitLimit}, preflight: ${!skipPreflight}, sig: ${signature?.slice(0, 12)}…)`);
+
+  const txHash = await connection.sendRawTransaction(serialized, {
+    skipPreflight,
+    maxRetries: 3,
+  });
+
+  const confirmation = await connection.confirmTransaction({
+    signature: txHash,
+    blockhash: latestBlockhash.blockhash,
+    lastValidBlockHeight: latestBlockhash.lastValidBlockHeight,
+  }, "confirmed");
+
+  if (confirmation.value.err) {
+    throw new Error(`Transaction failed on-chain: ${JSON.stringify(confirmation.value.err)}`);
+  }
+
+  log("rpc", `✓ Confirmed via RPC! Signature: ${txHash}`);
+  return txHash;
 }
 
 // ─── Claim Fees ────────────────────────────────────────────────

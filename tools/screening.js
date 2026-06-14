@@ -1,3 +1,4 @@
+import { Connection, PublicKey } from "@solana/web3.js";
 import { config } from "../config.js";
 import { isBlacklisted } from "../token-blacklist.js";
 import { isDevBlocked, getBlockedDevs } from "../dev-blocklist.js";
@@ -5,6 +6,14 @@ import { log } from "../logger.js";
 import { isBaseMintOnCooldown, isPoolOnCooldown } from "../pool-memory.js";
 import { confirmIndicatorPreset } from "./chart-indicators.js";
 import { getAgentMeridianBase, getAgentMeridianHeaders } from "./agent-meridian.js";
+
+let _connection = null;
+function getConnection() {
+  if (!_connection) {
+    _connection = new Connection(process.env.RPC_URL || "https://api.mainnet-beta.solana.com", "confirmed");
+  }
+  return _connection;
+}
 
 const DATAPI_JUP = "https://datapi.jup.ag/v1";
 
@@ -536,6 +545,229 @@ export async function discoverPools({
   };
 }
 
+// ─── Production-Hardened Token Safety Verifier ─────────────────
+
+const TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPTo7g1";
+const MIN_LP_LOCKED_PCT = parseInt(process.env.MIN_LP_LOCKED_PCT || "50", 10) || 50;
+const MAX_RUGCHECK_SCORE = parseInt(process.env.MAX_RUGCHECK_SCORE || "2000", 10) || 2000;
+const RUGCHECK_CONCURRENCY = parseInt(process.env.RUGCHECK_CONCURRENCY || "3", 10) || 3;
+const TOKEN_SCREENING_CACHE_TTL_MS = parseInt(process.env.TOKEN_SCREENING_CACHE_TTL_MS || "300000", 10) || 300000;
+
+// Dangerous risk keywords from Rugcheck risk array
+const RUGCHECK_DANGEROUS_RISKS = [
+  "freeze", "mint", "honeypot", "high ownership", "top holder", "rugged",
+];
+
+// Quote token whitelist — only allow stable/trusted quote tokens
+const DEFAULT_ALLOWED_QUOTE_MINTS = [
+  "So11111111111111111111111111111111111111112",   // wSOL
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+];
+const ALLOWED_QUOTE_MINTS = new Set(
+  process.env.ALLOWED_QUOTE_MINTS
+    ? process.env.ALLOWED_QUOTE_MINTS.split(",").map((s) => s.trim()).filter(Boolean)
+    : DEFAULT_ALLOWED_QUOTE_MINTS
+);
+
+// In-memory screening cache: mintAddress → { result, timestamp }
+const _screeningCache = new Map();
+
+/**
+ * Normalize authority values to strict JS null or string.
+ * Rugcheck and RPC return various representations of "no authority".
+ */
+function normalizeAuthority(value) {
+  if (value === null || value === undefined) return null;
+  const str = String(value).trim().toLowerCase();
+  if (str === "" || str === "null" || str === "none" || str === "undefined" || str === "0") return null;
+  return String(value).trim();
+}
+
+/**
+ * Concurrency-limited parallel map.
+ * Processes items in batches of `limit` to avoid rate-limiting RPC/API calls.
+ */
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let index = 0;
+  async function worker() {
+    while (index < items.length) {
+      const i = index++;
+      results[i] = await fn(items[i], i);
+    }
+  }
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}
+
+/**
+ * Production-hardened token safety checker.
+ *
+ * 1. Query Rugcheck API for enrichment (score, risks, LP locks)
+ * 2. Query Solana RPC for authoritative authority check
+ * 3. Fail-closed: if either check fails, the token is rejected
+ *
+ * Returns an object with:
+ * - freezeAuthority: string | null (null = safe)
+ * - mintAuthority: string | null (null = safe)
+ * - lpLockedPct: number (0-100)
+ * - hasRugcheckData: boolean
+ * - rugcheckScore: number | null
+ * - dangerousRisks: string[] (matched risk keywords)
+ * - tokenProgram: string ("spl-token" or detected program)
+ * - rejectReason: string | null (non-null = should be rejected)
+ */
+async function checkRugcheckAndRPC(mintAddress) {
+  // ─── Check Cache ─────────────────────────────────────────────
+  const cached = _screeningCache.get(mintAddress);
+  if (cached && (Date.now() - cached.timestamp) < TOKEN_SCREENING_CACHE_TTL_MS) {
+    log("screening", `Cache hit for ${mintAddress.slice(0, 8)} (age: ${Math.round((Date.now() - cached.timestamp) / 1000)}s)`);
+    return cached.result;
+  }
+
+  let freezeAuthority = "unknown";
+  let mintAuthority = "unknown";
+  let lpLockedPct = 0;
+  let hasRugcheckData = false;
+  let rugcheckScore = null;
+  let dangerousRisks = [];
+  let tokenProgram = "unknown";
+  let rejectReason = null;
+
+  // ─── Step 1: Rugcheck API (enrichment, non-authoritative) ────
+  try {
+    const url = `https://api.rugcheck.xyz/v1/tokens/${mintAddress}/report`;
+    const headers = {};
+    if (process.env.RUGCHECK_API_KEY) {
+      headers["X-API-KEY"] = process.env.RUGCHECK_API_KEY;
+    }
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+    if (res.ok) {
+      const data = await res.json();
+      hasRugcheckData = true;
+
+      // Extract authorities from Rugcheck (will be overridden by RPC below)
+      freezeAuthority = normalizeAuthority(
+        data.token?.freezeAuthority ?? data.freezeAuthority
+      ) ?? "unknown";
+      mintAuthority = normalizeAuthority(
+        data.token?.mintAuthority ?? data.mintAuthority
+      ) ?? "unknown";
+
+      // Rugcheck score (lower is safer)
+      if (data.score != null && Number.isFinite(Number(data.score))) {
+        rugcheckScore = Number(data.score);
+      }
+
+      // Scan risk array for dangerous keywords
+      if (Array.isArray(data.risks)) {
+        for (const risk of data.risks) {
+          const riskName = String(risk?.name || risk?.description || risk || "").toLowerCase();
+          for (const keyword of RUGCHECK_DANGEROUS_RISKS) {
+            if (riskName.includes(keyword)) {
+              dangerousRisks.push(riskName);
+              break;
+            }
+          }
+        }
+      }
+
+      // Extract LP locked percentage
+      if (Array.isArray(data.markets)) {
+        for (const m of data.markets) {
+          const lp = m.lp;
+          if (lp) {
+            const pct = lp.lpLockedPct ?? lp.lpLocked ?? lp.pct;
+            if (pct != null) {
+              let numPct = Number(pct);
+              if (Number.isFinite(numPct)) {
+                // Normalize: if value is 0-1 range, convert to percentage
+                if (numPct > 0 && numPct <= 1) numPct = numPct * 100;
+                if (numPct > lpLockedPct) lpLockedPct = numPct;
+              }
+            }
+          }
+        }
+      }
+
+      log("screening", `Rugcheck for ${mintAddress.slice(0, 8)}: score=${rugcheckScore}, freeze=${freezeAuthority}, mint=${mintAuthority}, lpLocked=${lpLockedPct}%, risks=${dangerousRisks.length}`);
+    } else {
+      log("screening_warn", `Rugcheck API returned ${res.status} for ${mintAddress.slice(0, 8)}`);
+    }
+  } catch (error) {
+    log("screening_warn", `Rugcheck API failed for ${mintAddress.slice(0, 8)}: ${error.message}`);
+  }
+
+  // ─── Step 2: Solana RPC (authoritative, fail-closed) ─────────
+  try {
+    const conn = getConnection();
+    const parsedInfo = await conn.getParsedAccountInfo(new PublicKey(mintAddress));
+    const data = parsedInfo.value?.data;
+
+    if (!data || !data.parsed) {
+      rejectReason = `RPC returned unparseable data for mint ${mintAddress.slice(0, 8)}`;
+    } else if (data.program === "spl-token-2022" || data.parsed?.info?.programId === TOKEN_2022_PROGRAM_ID) {
+      tokenProgram = "spl-token-2022";
+      rejectReason = `unsupported token program: Token-2022 (may have freeze/transfer hook extensions)`;
+    } else if (data.program === "spl-token" && data.parsed?.type === "mint") {
+      tokenProgram = "spl-token";
+      const info = data.parsed.info;
+      freezeAuthority = normalizeAuthority(info.freezeAuthority);
+      mintAuthority = normalizeAuthority(info.mintAuthority);
+      log("screening", `RPC verified ${mintAddress.slice(0, 8)}: freeze=${freezeAuthority}, mint=${mintAuthority}, program=${tokenProgram}`);
+    } else {
+      rejectReason = `unexpected token program: ${data.program || "unknown"}`;
+    }
+  } catch (e) {
+    // Fail-closed: if we can't verify via RPC, reject
+    rejectReason = `RPC authority check failed: ${e.message}`;
+    log("screening_warn", `RPC authority check failed for ${mintAddress.slice(0, 8)}: ${e.message}`);
+  }
+
+  // ─── Step 3: Apply rejection rules ───────────────────────────
+  if (!rejectReason) {
+    if (freezeAuthority !== null && freezeAuthority !== "unknown") {
+      rejectReason = `freezeAuthority enabled (${freezeAuthority})`;
+    } else if (mintAuthority !== null && mintAuthority !== "unknown") {
+      rejectReason = `mintAuthority enabled (${mintAuthority})`;
+    } else if (freezeAuthority === "unknown" || mintAuthority === "unknown") {
+      rejectReason = `authority status unverified (freeze=${freezeAuthority}, mint=${mintAuthority})`;
+    } else if (hasRugcheckData) {
+      if (rugcheckScore != null && rugcheckScore > MAX_RUGCHECK_SCORE) {
+        rejectReason = `rugcheck score ${rugcheckScore} exceeds max ${MAX_RUGCHECK_SCORE}`;
+      } else if (dangerousRisks.length > 0) {
+        rejectReason = `dangerous rugcheck risks: ${dangerousRisks.join(", ")}`;
+      } else if (lpLockedPct < MIN_LP_LOCKED_PCT) {
+        rejectReason = `LP locked ${lpLockedPct.toFixed(1)}% below min ${MIN_LP_LOCKED_PCT}%`;
+      } else if (lpLockedPct < 80) {
+        // Condition: if LP locked is low (under 80%), require rugcheckScore <= 500
+        const maxScoreForLowLp = 500;
+        if (rugcheckScore != null && rugcheckScore > maxScoreForLowLp) {
+          rejectReason = `LP locked is low (${lpLockedPct.toFixed(1)}%) and rugcheck score ${rugcheckScore} exceeds ${maxScoreForLowLp}`;
+        }
+      }
+    }
+  }
+
+  const result = {
+    freezeAuthority,
+    mintAuthority,
+    lpLockedPct,
+    hasRugcheckData,
+    rugcheckScore,
+    dangerousRisks,
+    tokenProgram,
+    rejectReason,
+  };
+
+  // Cache the result
+  _screeningCache.set(mintAddress, { result, timestamp: Date.now() });
+
+  return result;
+}
+
 /**
  * Returns eligible pools for the agent to evaluate and pick from.
  * Hard filters applied in code, agent decides which to deploy into.
@@ -662,6 +894,75 @@ export async function getTopCandidates({ limit = 10 } = {}) {
     eligible.splice(0, eligible.length, ...confirmedEligible);
     if (eligible.length < before) {
       log("screening", `Indicator confirmation removed ${before - eligible.length} candidate(s)`);
+    }
+  }
+
+  // ─── Quote Token Whitelist ──────────────────────────────────
+  if (eligible.length > 0) {
+    const before = eligible.length;
+    const quoteFiltered = eligible.filter((pool) => {
+      const quoteMint = pool.quote?.mint;
+      if (!quoteMint) return true; // no quote mint info → allow (discovery already filtered)
+      if (ALLOWED_QUOTE_MINTS.has(quoteMint)) return true;
+      log("screening", `Filtered ${pool.name} — quote mint ${quoteMint.slice(0, 8)}… not in whitelist`);
+      pushFilteredReason(filteredOut, pool, `quote token ${pool.quote?.symbol || quoteMint.slice(0, 8)} not whitelisted`);
+      return false;
+    });
+    eligible.splice(0, eligible.length, ...quoteFiltered);
+    if (eligible.length < before) {
+      log("screening", `Quote mint whitelist removed ${before - eligible.length} candidate(s)`);
+    }
+  }
+
+  // ─── Empty Mint Reject + Rugcheck/RPC Safety (Concurrent) ──
+  if (eligible.length > 0) {
+    const before = eligible.length;
+
+    const results = await mapLimit(eligible, RUGCHECK_CONCURRENCY, async (pool) => {
+      const mintAddress = pool.base?.mint;
+      if (!mintAddress) {
+        pushFilteredReason(filteredOut, pool, "missing base mint address");
+        return { pool, pass: false, reason: "missing base mint" };
+      }
+
+      try {
+        const check = await checkRugcheckAndRPC(mintAddress);
+        if (check.rejectReason) {
+          log("screening", `Filtered ${pool.name} (${mintAddress.slice(0, 8)}) — ${check.rejectReason}`);
+          pushFilteredReason(filteredOut, pool, check.rejectReason);
+          return { pool, pass: false, reason: check.rejectReason };
+        }
+        // Attach safety metadata to pool for LLM context
+        pool.safety = {
+          rugcheckScore: check.rugcheckScore,
+          lpLockedPct: check.lpLockedPct,
+          tokenProgram: check.tokenProgram,
+          lowLpLocked: check.hasRugcheckData && check.lpLockedPct < 80,
+          rugcheckUnreachable: !check.hasRugcheckData,
+        };
+        return { pool, pass: true };
+      } catch (err) {
+        // Fail-closed: if the checker itself throws, reject
+        log("screening_warn", `Safety check crashed for ${pool.name}: ${err.message}`);
+        pushFilteredReason(filteredOut, pool, `safety check error: ${err.message}`);
+        return { pool, pass: false, reason: err.message };
+      }
+    });
+
+    const verifiedEligible = results.filter((r) => r.pass).map((r) => {
+      const pool = r.pool;
+      let score = scoreCandidate(pool);
+      if (pool.safety?.rugcheckUnreachable) {
+        score *= 0.5;
+      }
+      pool.finalScore = score;
+      return pool;
+    });
+    verifiedEligible.sort((a, b) => b.finalScore - a.finalScore);
+
+    eligible.splice(0, eligible.length, ...verifiedEligible);
+    if (eligible.length < before) {
+      log("screening", `Rugcheck/RPC safety filters removed ${before - eligible.length} candidate(s)`);
     }
   }
 

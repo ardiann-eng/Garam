@@ -152,7 +152,8 @@ export async function sendMessage(text) {
 export async function sendMessageWithButtons(text, inlineKeyboard) {
   if (!TOKEN || !chatId) return;
   return postTelegram("sendMessage", {
-    text: String(text).slice(0, 4096),
+    text: markdownToHTML(text).slice(0, 4096),
+    parse_mode: "HTML",
     reply_markup: { inline_keyboard: inlineKeyboard },
   });
 }
@@ -160,6 +161,29 @@ export async function sendMessageWithButtons(text, inlineKeyboard) {
 export async function sendHTML(html) {
   if (!TOKEN || !chatId) return;
   return postTelegram("sendMessage", { text: html.slice(0, 4096), parse_mode: "HTML" });
+}
+
+export function escapeHTML(str) {
+  if (str == null) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+export function markdownToHTML(md) {
+  if (!md) return "";
+  let html = escapeHTML(md);
+  html = html.replace(/```(?:[a-zA-Z0-9]+)?\n([\s\S]*?)\n```/g, '<pre><code>$1</code></pre>');
+  html = html.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>');
+  html = html.replace(/\*([^*]+)\*/g, '<i>$1</i>');
+  return html;
+}
+
+export async function sendMarkdown(md) {
+  if (!TOKEN || !chatId) return;
+  return postTelegram("sendMessage", { text: markdownToHTML(md).slice(0, 4096), parse_mode: "HTML" });
 }
 
 export async function editMessage(text, messageId) {
@@ -174,7 +198,8 @@ export async function editMessageWithButtons(text, messageId, inlineKeyboard) {
   if (!TOKEN || !chatId || !messageId) return null;
   return postTelegram("editMessageText", {
     message_id: messageId,
-    text: String(text).slice(0, 4096),
+    text: markdownToHTML(text).slice(0, 4096),
+    parse_mode: "HTML",
     reply_markup: { inline_keyboard: inlineKeyboard },
   });
 }
@@ -220,24 +245,24 @@ function createTypingIndicator() {
 
 function toolLabel(name) {
   const labels = {
-    get_token_info: "get token info",
-    get_token_narrative: "get token narrative",
-    get_token_holders: "get token holders",
-    get_top_candidates: "get top candidates",
-    get_pool_detail: "get pool detail",
-    get_active_bin: "get active bin",
-    deploy_position: "deploy position",
-    close_position: "close position",
-    claim_fees: "claim fees",
+    get_token_info: "info token",
+    get_token_narrative: "narrative token",
+    get_token_holders: "holder token",
+    get_top_candidates: "cari kandidat",
+    get_pool_detail: "detail pool",
+    get_active_bin: "bin aktif",
+    deploy_position: "deploy posisi",
+    close_position: "tutup posisi",
+    claim_fees: "claim fee",
     swap_token: "swap token",
     update_config: "update config",
-    get_my_positions: "get positions",
-    get_wallet_balance: "get wallet balance",
-    check_smart_wallets_on_pool: "check smart wallets",
-    study_top_lpers: "study top LPers",
-    get_top_lpers: "get top LPers",
-    search_pools: "search pools",
-    discover_pools: "discover pools",
+    get_my_positions: "lihat posisi",
+    get_wallet_balance: "cek saldo",
+    check_smart_wallets_on_pool: "cek smart wallet",
+    study_top_lpers: "pelajari top LP",
+    get_top_lpers: "cari top LP",
+    search_pools: "cari pool",
+    discover_pools: "temukan pool",
   };
   return labels[name] || name.replace(/_/g, " ");
 }
@@ -248,24 +273,24 @@ function summarizeToolResult(name, result) {
   if (result.reason && result.blocked) return result.reason;
   switch (name) {
     case "deploy_position":
-      return result.position ? `position ${String(result.position).slice(0, 8)}...` : "submitted";
+      return result.position ? `posisi ${String(result.position).slice(0, 8)}...` : "terkirim";
     case "close_position":
-      return result.success ? "closed" : (result.reason || "failed");
+      return result.success ? "tertutup" : (result.reason || "gagal");
     case "claim_fees":
-      return result.claimed_amount != null ? `claimed ${result.claimed_amount}` : "done";
+      return result.claimed_amount != null ? `claim ${result.claimed_amount}` : "selesai";
     case "update_config":
-      return Object.keys(result.applied || {}).join(", ") || "updated";
+      return Object.keys(result.applied || {}).join(", ") || "diupdate";
     case "get_top_candidates":
-      return `${result.candidates?.length ?? 0} candidates`;
+      return `${result.candidates?.length ?? 0} kandidat`;
     case "get_my_positions":
-      return `${result.total_positions ?? result.positions?.length ?? 0} positions`;
+      return `${result.total_positions ?? result.positions?.length ?? 0} posisi`;
     case "get_wallet_balance":
       return `${result.sol ?? "?"} SOL`;
     case "study_top_lpers":
     case "get_top_lpers":
-      return `${result.lpers?.length ?? 0} LPers`;
+      return `${result.lpers?.length ?? 0} LP`;
     default:
-      return result.success === false ? "failed" : "done";
+      return result.success === false ? "gagal" : "selesai";
   }
 }
 
@@ -274,8 +299,8 @@ export async function createLiveMessage(title, intro = "Starting...") {
   const typing = createTypingIndicator();
 
   const state = {
-    title,
-    intro,
+    title: markdownToHTML(title),
+    intro: markdownToHTML(intro),
     toolLines: [],
     footer: "",
     messageId: null,
@@ -297,11 +322,15 @@ export async function createLiveMessage(title, intro = "Starting...") {
     state.flushRequested = false;
     const text = render();
     if (!state.messageId) {
-      const sent = await sendMessage(text);
+      const sent = await postTelegram("sendMessage", { text: text.slice(0, 4096), parse_mode: "HTML" });
       state.messageId = sent?.result?.message_id ?? null;
       return;
     }
-    await editMessage(text, state.messageId);
+    await postTelegram("editMessageText", {
+      message_id: state.messageId,
+      text: text.slice(0, 4096),
+      parse_mode: "HTML",
+    });
   }
 
   function scheduleFlush(delay = 300) {
@@ -315,9 +344,9 @@ export async function createLiveMessage(title, intro = "Starting...") {
   }
 
   async function upsertToolLine(name, icon, suffix = "") {
-    const label = toolLabel(name);
-    const line = `${icon} ${label}${suffix ? ` ${suffix}` : ""}`;
-    const idx = state.toolLines.findIndex((entry) => entry.includes(` ${label}`));
+    const label = escapeHTML(toolLabel(name));
+    const line = `${icon} <b>${label}</b>${suffix ? ` — ${escapeHTML(suffix)}` : ""}`;
+    const idx = state.toolLines.findIndex((entry) => entry.includes(`<b>${label}</b>`));
     if (idx >= 0) state.toolLines[idx] = line;
     else state.toolLines.push(line);
     scheduleFlush();
@@ -328,15 +357,15 @@ export async function createLiveMessage(title, intro = "Starting...") {
 
   return {
     async toolStart(name) {
-      await upsertToolLine(name, "ℹ️", "...");
+      await upsertToolLine(name, "⏳", "proses...");
     },
     async toolFinish(name, result, success) {
       const icon = success ? "✅" : "❌";
       const summary = summarizeToolResult(name, result);
-      await upsertToolLine(name, icon, summary ? `— ${summary}` : "");
+      await upsertToolLine(name, icon, summary ? `${summary}` : "selesai");
     },
     async note(text) {
-      state.intro = text;
+      state.intro = markdownToHTML(text);
       scheduleFlush();
     },
     async finalize(finalText) {
@@ -345,7 +374,7 @@ export async function createLiveMessage(title, intro = "Starting...") {
         state.flushTimer = null;
       }
       if (state.flushPromise) await state.flushPromise;
-      state.footer = finalText;
+      state.footer = markdownToHTML(finalText);
       await flushNow();
       _liveMessageDepth = Math.max(0, _liveMessageDepth - 1);
       typing.stop();
@@ -356,7 +385,7 @@ export async function createLiveMessage(title, intro = "Starting...") {
         state.flushTimer = null;
       }
       if (state.flushPromise) await state.flushPromise;
-      state.footer = `❌ ${errorText}`;
+      state.footer = `❌ <b>Gagal:</b> ${escapeHTML(errorText)}`;
       await flushNow();
       _liveMessageDepth = Math.max(0, _liveMessageDepth - 1);
       typing.stop();
@@ -463,49 +492,64 @@ export function stopPolling() {
 // ─── Notification helpers ────────────────────────────────────────
 export async function notifyDeploy({ pair, amountSol, position, tx, priceRange, rangeCoverage, binStep, baseFee }) {
   if (hasActiveLiveMessage()) return;
-  const priceStr = priceRange
-    ? `Price range: ${priceRange.min < 0.0001 ? priceRange.min.toExponential(3) : priceRange.min.toFixed(6)} – ${priceRange.max < 0.0001 ? priceRange.max.toExponential(3) : priceRange.max.toFixed(6)}\n`
-    : "";
-  const coverageStr = rangeCoverage
-    ? `Range cover: ${fmtPct(rangeCoverage.downside_pct)} downside | ${fmtPct(rangeCoverage.upside_pct)} upside | ${fmtPct(rangeCoverage.width_pct)} total\n`
-    : "";
-  const poolStr = (binStep || baseFee)
-    ? `Bin step: ${binStep ?? "?"}  |  Base fee: ${baseFee != null ? baseFee + "%" : "?"}\n`
-    : "";
-  await sendHTML(
-    `✅ <b>Deployed</b> ${pair}\n` +
-    `Amount: ${amountSol} SOL\n` +
-    priceStr +
-    coverageStr +
-    poolStr +
-    `Position: <code>${position?.slice(0, 8)}...</code>\n` +
-    `Tx: <code>${tx?.slice(0, 16)}...</code>`
-  );
+  const isDryRun = !position && !tx;
+  const lines = [];
+  lines.push(isDryRun ? "🟡 <b>Simulasi Deploy</b>" : "🚀 <b>Posisi Baru Dibuka</b>");
+  lines.push("");
+  lines.push(`📌 <b>Pasangan:</b> ${pair}`);
+  lines.push(`💰 <b>Alokasi:</b> ${amountSol} SOL`);
+  if (priceRange) {
+    const pMin = priceRange.min < 0.0001 ? priceRange.min.toExponential(3) : priceRange.min.toFixed(6);
+    const pMax = priceRange.max < 0.0001 ? priceRange.max.toExponential(3) : priceRange.max.toFixed(6);
+    lines.push(`📊 <b>Rentang Harga:</b> ${pMin} → ${pMax}`);
+  }
+  if (rangeCoverage) {
+    lines.push(`📈 <b>Cakupan Rentang:</b> ${fmtPct(rangeCoverage.downside_pct)} Downside • ${fmtPct(rangeCoverage.upside_pct)} Upside (Total Lebar: ${fmtPct(rangeCoverage.width_pct)})`);
+  }
+  if (binStep || baseFee) {
+    lines.push(`⚙️ <b>Bin Step:</b> ${binStep ?? "?"} • <b>Fee:</b> ${baseFee != null ? baseFee + "%" : "?"}`);
+  }
+  if (position) lines.push(`🔗 <b>Posisi:</b> <code>${position.slice(0, 8)}...</code>`);
+  if (tx) lines.push(`⛓️ <b>Transaksi:</b> <code>${tx.slice(0, 16)}...</code>`);
+  if (isDryRun) lines.push("\n🛡️ <i>Mode simulasi — tidak ada transaksi real</i>");
+  await sendHTML(lines.join("\n"));
 }
 
 export async function notifyClose({ pair, pnlUsd, pnlPct }) {
   if (hasActiveLiveMessage()) return;
   const sign = pnlUsd >= 0 ? "+" : "";
-  await sendHTML(
-    `🔒 <b>Closed</b> ${pair}\n` +
-    `PnL: ${sign}$${(pnlUsd ?? 0).toFixed(2)} (${sign}${(pnlPct ?? 0).toFixed(2)}%)`
-  );
+  const isDryRun = process.env.DRY_RUN === "true";
+  const pnlIcon = (pnlUsd ?? 0) >= 0 ? "💚" : "🔴";
+  const headerEmoji = isDryRun ? "🟡" : "🔒";
+  const label = isDryRun ? "Simulasi Tutup" : "Posisi Ditutup";
+  const lines = [
+    `${headerEmoji} <b>${label}</b>`,
+    "",
+    `📌 <b>Pasangan:</b> ${pair}`,
+    `${pnlIcon} <b>PnL:</b> ${sign}$${(pnlUsd ?? 0).toFixed(2)} (${sign}${(pnlPct ?? 0).toFixed(2)}%)`,
+  ];
+  if (isDryRun) lines.push("\n🛡️ <i>Mode simulasi — tidak ada transaksi real</i>");
+  await sendHTML(lines.join("\n"));
 }
 
 export async function notifySwap({ inputSymbol, outputSymbol, amountIn, amountOut, tx }) {
   if (hasActiveLiveMessage()) return;
-  await sendHTML(
-    `🔄 <b>Swapped</b> ${inputSymbol} → ${outputSymbol}\n` +
-    `In: ${amountIn ?? "?"} | Out: ${amountOut ?? "?"}\n` +
-    `Tx: <code>${tx?.slice(0, 16)}...</code>`
-  );
+  const lines = [
+    "🔄 <b>Token Diswap</b>",
+    "",
+    `📥 <b>Masuk:</b> ${amountIn ?? "?"} ${inputSymbol}`,
+    `📤 <b>Keluar:</b> ${amountOut ?? "?"} ${outputSymbol}`,
+  ];
+  if (tx) lines.push(`⛓️ <b>Transaksi:</b> <code>${tx.slice(0, 16)}...</code>`);
+  await sendHTML(lines.join("\n"));
 }
 
 export async function notifyOutOfRange({ pair, minutesOOR }) {
   if (hasActiveLiveMessage()) return;
   await sendHTML(
-    `⚠️ <b>Out of Range</b> ${pair}\n` +
-    `Been OOR for ${minutesOOR} minutes`
+    `⚠️ <b>Posisi Di Luar Range</b>\n\n` +
+    `📌 <b>Pasangan:</b> ${pair}\n` +
+    `⏱️ <b>Durasi OOR:</b> ${minutesOOR} menit`
   );
 }
 

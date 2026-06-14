@@ -17,6 +17,8 @@ import {
   sendMessage,
   sendMessageWithButtons,
   sendHTML,
+  sendMarkdown,
+  escapeHTML,
   editMessage,
   editMessageWithButtons,
   answerCallbackQuery,
@@ -214,14 +216,14 @@ export async function runManagementCycle({ silent = false } = {}) {
 
   try {
     if (!silent && telegramEnabled()) {
-      liveMessage = await createLiveMessage("🔄 Management Cycle", "Evaluating positions...");
+      liveMessage = await createLiveMessage("🤖 Meridian • Management", "Memindai posisi terbuka...");
     }
     const livePositions = await getMyPositions({ force: true }).catch(() => null);
     positions = livePositions?.positions || [];
 
     if (positions.length === 0) {
       log("cron", "No open positions — triggering screening cycle");
-      mgmtReport = "No open positions. Triggering screening cycle.";
+      mgmtReport = "📭 Tidak ada posisi terbuka saat ini.\nMemulai siklus screening otomatis...";
       runScreeningCycle().catch((e) => log("cron_error", `Triggered screening failed: ${e.message}`));
       return mgmtReport;
     }
@@ -289,26 +291,35 @@ export async function runManagementCycle({ silent = false } = {}) {
 
     const reportLines = positionData.map((p) => {
       const act = actionMap.get(p.position);
-      const inRange = p.in_range ? "🟢 IN" : `🔴 OOR ${p.minutes_out_of_range ?? 0}m`;
+      const rangeStatus = p.in_range ? "🟢 Dalam Range" : `🔴 OOR ${p.minutes_out_of_range ?? 0}m`;
       const val = config.management.solMode ? `◎${p.total_value_usd ?? "?"}` : `$${p.total_value_usd ?? "?"}`;
       const unclaimed = config.management.solMode ? `◎${p.unclaimed_fees_usd ?? "?"}` : `$${p.unclaimed_fees_usd ?? "?"}`;
-      const statusLabel = act.action === "INSTRUCTION" ? "HOLD (instruction)" : act.action;
-      let line = `**${p.pair}** | Age: ${p.age_minutes ?? "?"}m | Val: ${val} | Unclaimed: ${unclaimed} | PnL: ${p.pnl_pct ?? "?"}% | Yield: ${p.fee_per_tvl_24h ?? "?"}% | ${inRange} | ${statusLabel}`;
-      if (p.instruction) line += `\nNote: "${p.instruction}"`;
-      if (act.action === "CLOSE" && act.rule === "exit") line += `\n⚡ Trailing TP: ${act.reason}`;
-      if (act.action === "CLOSE" && act.rule && act.rule !== "exit") line += `\nRule ${act.rule}: ${act.reason}`;
-      if (act.action === "CLAIM") line += `\n→ Claiming fees`;
-      return line;
+      let statusIcon = "🔹";
+      let statusLabel = "Tidak ada aksi";
+      if (act.action === "INSTRUCTION") { statusIcon = "📝"; statusLabel = "Evaluasi instruksi"; }
+      else if (act.action === "CLOSE") { statusIcon = "🔴"; statusLabel = "Tutup posisi"; }
+      else if (act.action === "CLAIM") { statusIcon = "💸"; statusLabel = "Claim fee"; }
+      const lines = [
+        `📌 ${p.pair}`,
+        `   💰 ${val} • PnL ${p.pnl_pct ?? "?"}% • Fee ${unclaimed}`,
+        `   ⏱️ ${p.age_minutes ?? "?"}m • Yield ${p.fee_per_tvl_24h ?? "?"}%/24h • ${rangeStatus}`,
+        `   ${statusIcon} ${statusLabel}`,
+      ];
+      if (p.instruction) lines.push(`   📝 "${p.instruction}"`);
+      if (act.action === "CLOSE" && act.rule === "exit") lines.push(`   ⚡ ${act.reason}`);
+      if (act.action === "CLOSE" && act.rule && act.rule !== "exit") lines.push(`   ⚡ Rule ${act.rule}: ${act.reason}`);
+      if (act.action === "CLAIM") lines.push(`   💸 Auto-claim fee`);
+      return lines.join("\n");
     });
 
     const needsAction = [...actionMap.values()].filter(a => a.action !== "STAY");
     const actionSummary = needsAction.length > 0
-      ? needsAction.map(a => a.action === "INSTRUCTION" ? "EVAL instruction" : `${a.action}${a.reason ? ` (${a.reason})` : ""}`).join(", ")
-      : "no action";
+      ? needsAction.map(a => a.action === "INSTRUCTION" ? "Evaluasi instruksi" : `${a.action === "CLOSE" ? "Tutup" : a.action === "CLAIM" ? "Claim" : a.action}${a.reason ? ` (${a.reason})` : ""}`).join(", ")
+      : "Semua posisi stabil";
 
     const cur = config.management.solMode ? "◎" : "$";
     mgmtReport = reportLines.join("\n\n") +
-      `\n\nSummary: 💼 ${positions.length} positions | ${cur}${totalValue.toFixed(4)} | fees: ${cur}${totalUnclaimed.toFixed(4)} | ${actionSummary}`;
+      `\n\n📊 Ringkasan\n💼 ${positions.length} posisi • ${cur}${totalValue.toFixed(4)} total • ${cur}${totalUnclaimed.toFixed(4)} fee\n🔹 ${actionSummary}`;
 
     // ── Call LLM only if action needed ──────────────────────────────
     const actionPositions = positionData.filter(p => {
@@ -370,7 +381,7 @@ After executing, write a brief one-line result per position.
     if (!silent && telegramEnabled()) {
       if (mgmtReport) {
         if (liveMessage) await liveMessage.finalize(stripThink(mgmtReport)).catch(() => {});
-        else sendMessage(`🔄 Management Cycle\n\n${stripThink(mgmtReport)}`).catch(() => { });
+        else sendMarkdown(`🤖 **Meridian • Manajemen**\n\n${stripThink(mgmtReport)}`).catch(() => { });
       }
       for (const p of positions) {
         if (!p.in_range && p.minutes_out_of_range >= config.management.outOfRangeWaitMinutes) {
@@ -429,7 +440,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
     return screenReport;
   }
   if (!silent && telegramEnabled()) {
-    liveMessage = await createLiveMessage("🔍 Screening Cycle", "Scanning candidates...");
+    liveMessage = await createLiveMessage("🤖 Meridian • Screening", "Mencari pool terbaik...");
   }
   timers.screeningLastRun = Date.now();
   log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
@@ -498,8 +509,8 @@ export async function runScreeningCycle({ silent = false } = {}) {
         .map((entry) => `- ${entry.name}: ${entry.reason}`)
         .join("\n");
       screenReport = combinedExamples
-        ? `No candidates available.\nFiltered examples:\n${combinedExamples}`
-        : `No candidates available (all filtered by launchpad / holder-quality rules).`;
+        ? `📭 Tidak ada kandidat yang lolos filter.\n\n❌ Ditolak:\n${combinedExamples}`
+        : `📭 Tidak ada kandidat yang memenuhi kriteria saat ini.\nSemua pool tersaring oleh filter launchpad atau kualitas holder.`;
       appendDecision({
         type: "no_deploy",
         actor: "SCREENER",
@@ -515,18 +526,16 @@ export async function runScreeningCycle({ silent = false } = {}) {
       if (skipReason) {
         const candidateName = passing[0].pool?.name || "unknown";
         screenReport = [
-          "⛔ NO DEPLOY",
+          "⛔ Tidak Jadi Deploy",
           "",
-          "Cycle finished with no valid entry.",
+          "Siklus selesai tanpa entry yang valid.",
           "",
-          "BEST LOOKING CANDIDATE",
-          candidateName,
+          `🏆 Kandidat terbaik: ${candidateName}`,
           "",
-          "WHY SKIPPED",
-          `Only one candidate survived filtering, but it was not worth deploying: ${skipReason}.`,
+          `❌ Alasan: Hanya satu kandidat lolos filter, namun tidak layak deploy — ${skipReason}.`,
           "",
-          "REJECTED",
-          `- ${candidateName}: ${skipReason}`,
+          `📋 Ditolak:`,
+          `• ${candidateName}: ${skipReason}`,
         ].join("\n");
         appendDecision({
           type: "no_deploy",
@@ -559,11 +568,16 @@ export async function runScreeningCycle({ silent = false } = {}) {
         ? `  pvp: HIGH — rival ${pool.pvp_rival_name || pool.pvp_symbol} (${pool.pvp_rival_mint?.slice(0, 8)}...) has pool ${pool.pvp_rival_pool?.slice(0, 8)}..., tvl=$${pool.pvp_rival_tvl}, holders=${pool.pvp_rival_holders}, fees=${pool.pvp_rival_fees}SOL`
         : null;
 
+      const safetyLine = pool.safety
+        ? `  safety: score=${pool.safety.rugcheckScore ?? "unknown"}, lpLocked=${pool.safety.lpLockedPct != null ? `${pool.safety.lpLockedPct.toFixed(1)}%` : "unknown"}, program=${pool.safety.tokenProgram}${pool.safety.rugcheckUnreachable ? " (WARNING: Rugcheck unreachable - limit exposure to 50%)" : ""}${pool.safety.lowLpLocked ? " (WARNING: Low LP locking)" : ""}`
+        : null;
+
       const block = [
         `POOL: ${pool.name} (${pool.pool})`,
         `  metrics: bin_step=${pool.bin_step}, fee_pct=${pool.fee_pct}%, fee_tvl=${pool.fee_active_tvl_ratio}, vol=$${pool.volume_window}, tvl=$${pool.tvl ?? pool.active_tvl}, volatility_${pool.volatility_timeframe || "30m"}=${pool.volatility}, mcap=$${pool.mcap}, organic=${pool.organic_score}${pool.token_age_hours != null ? `, age=${pool.token_age_hours}h` : ""}`,
         `  audit: top10=${top10Pct}%, bots=${botPct}%, fees=${feesSol}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
         pvpLine,
+        safetyLine,
         `  smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map(w => w.name).join(", ")})` : ""}`,
         activeBin != null ? `  active_bin: ${activeBin}` : null,
         priceChange != null ? `  1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${netBuyers ?? "?"}` : null,
@@ -610,15 +624,33 @@ STEPS:
    pass deploy_position.volatility = the candidate volatility value.
    For single-side SOL deploys, do not invent upside:
    set amount_y only, keep amount_x = 0, keep bins_above = 0, and let the upper bin stay at the active bin.
-4. Report in this exact format (no tables, no extra sections):
-   🚀 DEPLOYED
+4. Report in this exact format (use bold markdown tags for headers and bold list names, no horizontal lines, no tables, no pipe characters, translate all labels to Indonesian):
+   🚀 **Posisi Baru Berhasil Dibuka**
 
-   <pool name>
-   <pool address>
+   **Pasangan:** <pool name>
+   **Kontrak Pool:** \`<pool address>\`
 
-   ◎ <deploy amount> SOL | <strategy> | bin <active_bin>
-   Range: <minPrice> → <maxPrice>
-   Range cover: <downside %> downside | <upside %> upside | <total width %> total
+   💰 **Investasi:** <deploy amount> SOL (Strategi: <strategy> • Bin Aktif: <active_bin>)
+   📊 **Rentang Harga:** <minPrice> → <maxPrice>
+   📈 **Cakupan Rentang:** <downside %> Downside • <upside %> Upside (Total Lebar: <total width %>)
+
+   📊 **Metrik Pasar:**
+   • Fee/TVL: <x>%
+   • Volume: $<x>
+   • TVL: $<x>
+   • Volatilitas: <x>
+   • Skor Organik: <x>
+   • Mcap: $<x>
+   • Umur Token: <x> jam
+
+   🛡️ **Hasil Audit & Kepercayaan:**
+   • Top 10 Holder: <x>%
+   • Holder Robot (Bots): <x>%
+   • Biaya Dibayar (Fees): <x> SOL
+   • Smart Wallet Terdeteksi: <names or none>
+
+   💡 **Analisis Keputusan (Mengapa Layak Deploy):**
+   <2-4 kalimat ringkas mengapa pool ini terpilih, risiko utamanya, dan mengapa ia lebih unggul dari opsi lainnya>
 
    IMPORTANT:
    - Do NOT calculate the range percentages yourself.
@@ -627,36 +659,18 @@ STEPS:
      range_coverage.upside_pct
      range_coverage.width_pct
 
-   MARKET
-   Fee/TVL: <x>%
-   Volume: $<x>
-   TVL: $<x>
-   Volatility: <x>
-   Organic: <x>
-   Mcap: $<x>
-   Age: <x>h
-
-   AUDIT
-   Top10: <x>%
-   Bots: <x>%
-   Fees paid: <x> SOL
-   Smart wallets: <names or none>
-
-   WHY THIS WON
-   <2-4 concise sentences on why this pool won, key risks, and why it still beat the alternatives>
 5. If no pool qualifies, report in this exact format instead:
-   ⛔ NO DEPLOY
+   ⛔ **Laporan Screening: Tidak Ada Deployment**
 
-   Cycle finished with no valid entry.
+   Siklus screening selesai tanpa menemukan entri yang memenuhi kriteria kelayakan.
 
-   BEST LOOKING CANDIDATE
-   <name or none>
+   🏆 **Kandidat Terkuat:** <name or none>
 
-   WHY SKIPPED
-   <2-4 concise sentences explaining why nothing was good enough>
+   ❌ **Alasan Tidak Deploy:**
+   <2-4 kalimat penjelasan mengapa kandidat terbaik tidak layak atau mengapa pasar belum kondusif>
 
-   REJECTED
-   <short flat list of top candidate names and why they were skipped>
+   📋 **Daftar Kandidat Lain yang Ditolak:**
+   <daftar flat singkat nama kandidat dan alasan singkat mengapa ditolak>
 IMPORTANT:
 - Keep the whole report compact and highly scannable for Telegram.
       `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
@@ -696,7 +710,7 @@ IMPORTANT:
     if (!silent && telegramEnabled()) {
       if (screenReport) {
         if (liveMessage) await liveMessage.finalize(stripThink(screenReport)).catch(() => {});
-        else sendMessage(`🔍 Screening Cycle\n\n${stripThink(screenReport)}`).catch(() => { });
+        else sendMarkdown(`🔍 **Siklus Screening**\n\n${stripThink(screenReport)}`).catch(() => { });
       }
     }
   }
@@ -944,45 +958,45 @@ function getLatestCandidatesMeta() {
 }
 
 function describeLatestCandidates(limit = 5) {
-  if (!_latestCandidates.length) return "No cached candidates yet. Run /screen first.";
+  if (!_latestCandidates.length) return "Tidak ada kandidat tersimpan. Jalankan /screen terlebih dahulu.";
   const lines = _latestCandidates.slice(0, limit).map((pool, i) => {
     const feeTvl = pool.fee_active_tvl_ratio ?? pool.fee_tvl_ratio ?? "?";
     const vol = pool.volume_window ?? pool.volume_24h ?? "?";
     const active = pool.active_pct ?? "?";
     const organic = pool.organic_score ?? "?";
-    return `${i + 1}. ${pool.name} | fee/aTVL ${feeTvl}% | vol $${vol} | in-range ${active}% | organic ${organic}`;
+    return `${i + 1}. **${pool.name}**\n   • Fee/aTVL: ${feeTvl}%\n   • Volume: $${vol}\n   • In-Range: ${active}%\n   • Skor Organik: ${organic}`;
   });
-  const age = _latestCandidatesAt ? new Date(_latestCandidatesAt).toLocaleString("en-US", { hour12: false }) : "unknown";
-  return `Latest candidates (${_latestCandidates.length}) — updated ${age}\n\n${lines.join("\n")}`;
+  const age = _latestCandidatesAt ? new Date(_latestCandidatesAt).toLocaleString("id-ID", { hour12: false }) : "tidak diketahui";
+  return `📋 **Kandidat Terkini (${_latestCandidates.length})** — diperbarui ${age}\n\n${lines.join("\n\n")}`;
 }
 
 function formatWalletStatus(wallet, positions) {
   const deployAmount = computeDeployAmount(wallet.sol);
-  const hive = isHiveMindEnabled() ? "on" : "off";
+  const hive = isHiveMindEnabled() ? "aktif" : "nonaktif";
   return [
-    `Wallet: ${wallet.sol} SOL ($${wallet.sol_usd})`,
-    `SOL price: $${wallet.sol_price}`,
-    `Open positions: ${positions.total_positions}/${config.risk.maxPositions}`,
-    `Next deploy amount: ${deployAmount} SOL`,
-    `Dry run: ${process.env.DRY_RUN === "true" ? "yes" : "no"}`,
-    `HiveMind: ${hive}`,
+    `💳 **Saldo Dompet:** ${wallet.sol} SOL (~$${wallet.sol_usd})`,
+    `🏷️ **Harga SOL:** $${wallet.sol_price}`,
+    `📂 **Posisi Terbuka:** ${positions.total_positions}/${config.risk.maxPositions}`,
+    `🚀 **Alokasi Deploy Berikutnya:** ${deployAmount} SOL`,
+    `🛡️ **Mode Simulasi (Dry Run):** ${process.env.DRY_RUN === "true" ? "Ya" : "Tidak"}`,
+    `🧠 **HiveMind:** ${hive}`,
   ].join("\n");
 }
 
 function formatConfigSnapshot() {
   return [
-    "Config snapshot",
+    "⚙️ **Konfigurasi Sistem Aktif**",
     "",
-    `Strategy: ${config.strategy.strategy} | binsBelow: ${config.strategy.minBinsBelow}-${config.strategy.maxBinsBelow} | default ${config.strategy.defaultBinsBelow}`,
-    `Deploy: ${config.management.deployAmountSol} SOL | gasReserve: ${config.management.gasReserve} | maxPositions: ${config.risk.maxPositions}`,
-    `Stop loss: ${config.management.stopLossPct}% | take profit: ${config.management.takeProfitPct}%`,
-    `Trailing: ${config.management.trailingTakeProfit ? "on" : "off"} | trigger ${config.management.trailingTriggerPct}% | drop ${config.management.trailingDropPct}%`,
-    `OOR: ${config.management.outOfRangeWaitMinutes}m | cooldown ${config.management.oorCooldownTriggerCount}x / ${config.management.oorCooldownHours}h`,
-    `Repeat deploy cooldown: ${config.management.repeatDeployCooldownEnabled ? "on" : "off"} | ${config.management.repeatDeployCooldownTriggerCount}x / ${config.management.repeatDeployCooldownHours}h | min fee earned ${config.management.repeatDeployCooldownMinFeeEarnedPct}% | ${config.management.repeatDeployCooldownScope}`,
-    `Yield floor: ${config.management.minFeePerTvl24h}% | min age ${config.management.minAgeBeforeYieldCheck}m`,
-    `Screening: ${config.screening.category} / ${config.screening.timeframe} | TVL ${config.screening.minTvl}-${config.screening.maxTvl}`,
-    `Intervals: manage ${config.schedule.managementIntervalMin}m | screen ${config.schedule.screeningIntervalMin}m`,
-    `HiveMind: ${isHiveMindEnabled() ? "enabled" : "disabled"}${config.hiveMind.agentId ? ` | ${config.hiveMind.agentId}` : ""}`,
+    `• **Strategi:** ${config.strategy.strategy} (Bins Below: ${config.strategy.minBinsBelow}-${config.strategy.maxBinsBelow}, Default: ${config.strategy.defaultBinsBelow})`,
+    `• **Alokasi Deploy:** ${config.management.deployAmountSol} SOL (Gas Reserve: ${config.management.gasReserve} SOL, Maks Posisi: ${config.risk.maxPositions})`,
+    `• **Batas Resiko:** SL ${config.management.stopLossPct}% / TP ${config.management.takeProfitPct}%`,
+    `• **Trailing TP:** ${config.management.trailingTakeProfit ? "Aktif" : "Nonaktif"} (Trigger: ${config.management.trailingTriggerPct}%, Drop: ${config.management.trailingDropPct}%)`,
+    `• **OOR (Out of Range):** Tunggu ${config.management.outOfRangeWaitMinutes}m | Cooldown: ${config.management.oorCooldownTriggerCount}x / ${config.management.oorCooldownHours}j`,
+    `• **Redeploy Cooldown:** ${config.management.repeatDeployCooldownEnabled ? "Aktif" : "Nonaktif"} (${config.management.repeatDeployCooldownTriggerCount}x / ${config.management.repeatDeployCooldownHours}j | Min fee: ${config.management.repeatDeployCooldownMinFeeEarnedPct}%)`,
+    `• **Yield Floor:** ${config.management.minFeePerTvl24h}% per 24j (Min umur: ${config.management.minAgeBeforeYieldCheck}m)`,
+    `• **Screening:** Kategori ${config.screening.category} (${config.screening.timeframe}) | TVL: $${config.screening.minTvl}-$${config.screening.maxTvl}`,
+    `• **Interval:** Kelola ${config.schedule.managementIntervalMin}m / Screening ${config.schedule.screeningIntervalMin}m`,
+    `• **HiveMind:** ${isHiveMindEnabled() ? `Aktif (${config.hiveMind.agentId || "Tanpa ID"})` : "Nonaktif"}`,
   ].join("\n");
 }
 
@@ -1058,14 +1072,15 @@ function stepButtons(key, label, step, { digits = 2 } = {}) {
 }
 
 function renderSettingsMenu(page = "main") {
-  const title = page === "main" ? "Settings menu" : `Settings: ${page}`;
+  const title = page === "main" ? "🤖 Menu Pengaturan" : `⚙️ Pengaturan: ${page}`;
   const summary = [
-    title,
+    `**${title}**`,
     "",
-    `Mode: ${config.management.solMode ? "SOL" : "USD"} | Relay: ${config.api.lpAgentRelayEnabled ? "on" : "off"}`,
-    `Strategy: ${config.strategy.strategy} | bins ${config.strategy.minBinsBelow}-${config.strategy.maxBinsBelow} | deploy ${config.management.deployAmountSol} SOL`,
-    `TP/SL: ${config.management.takeProfitPct}% / ${config.management.stopLossPct}% | trailing ${config.management.trailingTakeProfit ? "on" : "off"}`,
-    `Indicators: ${config.indicators.enabled ? "on" : "off"} | entry ${config.indicators.entryPreset} | ${fmtSettingValue(config.indicators.intervals)}`,
+    `• **Mode Denominasi:** ${config.management.solMode ? "SOL" : "USD"}`,
+    `• **Relay API:** ${config.api.lpAgentRelayEnabled ? "Aktif" : "Nonaktif"}`,
+    `• **Strategi:** ${config.strategy.strategy} (Bin: ${config.strategy.minBinsBelow}-${config.strategy.maxBinsBelow}, Deploy: ${config.management.deployAmountSol} SOL)`,
+    `• **TP/SL:** TP ${config.management.takeProfitPct}% / SL ${config.management.stopLossPct}% (Trailing: ${config.management.trailingTakeProfit ? "Aktif" : "Nonaktif"})`,
+    `• **Indikator:** ${config.indicators.enabled ? "Aktif" : "Nonaktif"} (Entry: ${config.indicators.entryPreset}, TF: ${fmtSettingValue(config.indicators.intervals)})`,
   ].join("\n");
 
   const nav = [
@@ -1241,28 +1256,35 @@ async function applySettingsMenuCallback(msg) {
 
 function formatHelpText() {
   return [
-    "Telegram commands",
+    "🤖 **Panduan Perintah Meridian Bot**",
     "",
-    "/help — show commands",
-    "/status — wallet + positions snapshot",
-    "/wallet — wallet, deploy amount, HiveMind status",
-    "/positions — list open positions",
-    "/pool <n> — detailed info for one open position",
-    "/close <n> — close one position by index",
-    "/closeall — close all open positions",
-    "/set <n> <note> — set note/instruction on position",
-    "/config — show important runtime config",
-    "/settings — button menu for common config",
-    "/setcfg <key> <value> — update persisted config",
-    "/screen — refresh deterministic candidate list",
-    "/candidates — show latest cached candidates",
-    "/deploy <n> — deploy candidate by cached index",
-    "/briefing — morning briefing",
-    "/hive — HiveMind sync status",
-    "/hive pull — manual HiveMind pull now",
-    "/pause — stop cron cycles",
-    "/resume — start cron cycles again",
-    "/stop — shut down agent",
+    "💳 **Informasi & Status:**",
+    "• /status — Ringkasan saldo dompet & posisi aktif",
+    "• /wallet — Rincian saldo & alokasi deploy berikutnya",
+    "• /config — Menampilkan konfigurasi aktif saat ini",
+    "• /briefing — Laporan kinerja harian (24 jam terakhir)",
+    "• /help — Menampilkan panduan perintah ini",
+    "",
+    "📊 **Manajemen Posisi:**",
+    "• /positions — Daftar seluruh posisi aktif",
+    "• /pool `<n>` — Rincian lengkap posisi tertentu",
+    "• /close `<n>` — Menutup posisi tertentu",
+    "• /closeall — Menutup seluruh posisi aktif",
+    "• /set `<n>` `<instruksi>` — Mengatur instruksi khusus pada posisi",
+    "",
+    "🔍 **Screening & Deployment:**",
+    "• /screen — Melakukan penyaringan ulang kandidat pool",
+    "• /candidates — Menampilkan daftar kandidat tersimpan",
+    "• /deploy `<n>` — Membuka posisi pada kandidat terpilih",
+    "",
+    "⚙️ **Sistem & Sinkronisasi:**",
+    "• /settings — Menu tombol konfigurasi umum",
+    "• /setcfg `<kunci>` `<nilai>` — Memperbarui nilai konfigurasi",
+    "• /hive — Status sinkronisasi HiveMind",
+    "• /hive pull — Sinkronisasi manual HiveMind sekarang",
+    "• /pause — Menangguhkan siklus otomatis",
+    "• /resume — Menjalankan kembali siklus otomatis",
+    "• /stop — Mematikan bot/agen secara aman",
   ].join("\n");
 }
 
@@ -1274,16 +1296,16 @@ async function runDeterministicScreen(limit = 5) {
     const lines = candidates.map((pool, i) => {
       const feeTvl = pool.fee_active_tvl_ratio ?? pool.fee_tvl_ratio ?? "?";
       const vol = pool.volume_window ?? pool.volume_24h ?? "?";
-      return `${i + 1}. ${pool.name} | ${pool.pool}\n   fee/aTVL ${feeTvl}% | vol $${vol} | organic ${pool.organic_score ?? "?"}`;
+      return `${i + 1}. **${pool.name}**\n   • Address: \`${pool.pool}\`\n   • Fee/aTVL: ${feeTvl}%\n   • Volume: $${vol}\n   • Skor Organik: ${pool.organic_score ?? "?"}`;
     });
-    return `Top candidates (${candidates.length})\n\n${lines.join("\n")}`;
+    return `📋 **Hasil Screening Kandidat (${candidates.length})**\n\n${lines.join("\n\n")}`;
   }
   const examples = (top?.filtered_examples || []).slice(0, 3)
-    .map((entry) => `- ${entry.name}: ${entry.reason}`)
+    .map((entry) => `• **${entry.name}**: ${entry.reason}`)
     .join("\n");
   return examples
-    ? `No candidates available.\nFiltered examples:\n${examples}`
-    : "No candidates available right now.";
+    ? `📭 **Tidak ada kandidat lolos screening saat ini.**\n\n**Alasan Penyaringan:**\n${examples}`
+    : "📭 **Tidak ada kandidat yang tersedia saat ini.**";
 }
 
 async function deployLatestCandidate(index) {
@@ -1374,15 +1396,25 @@ async function telegramHandler(msg) {
     return;
   }
   if (text === "/settings" || text === "/menu" || text === "/configmenu") {
-    await showSettingsMenu().catch((e) => sendMessage(`Settings error: ${e.message}`).catch(() => {}));
+    await showSettingsMenu().catch((e) => sendMarkdown(`❌ **Gagal memuat pengaturan:** \`${escapeHTML(e.message)}\``).catch(() => {}));
     return;
   }
-  if (_managementBusy || _screeningBusy || busy) {
+
+  const isWriteCommand = 
+    text.startsWith("/close") ||
+    text.startsWith("/deploy") ||
+    text.startsWith("/set ") ||
+    text.startsWith("/setcfg") ||
+    text === "/screen" ||
+    text === "/hive pull" ||
+    (!text.startsWith("/") && text.length > 0);
+
+  if (isWriteCommand && (_managementBusy || _screeningBusy || busy)) {
     if (_telegramQueue.length < 5) {
       _telegramQueue.push(msg);
-      sendMessage(`⏳ Queued (${_telegramQueue.length} in queue): "${text.slice(0, 60)}"`).catch(() => {});
+      sendMarkdown(`⏳ **Permintaan Masuk Antrean** (${_telegramQueue.length}/5 dalam antrean):\n"${escapeHTML(text.slice(0, 60))}"`).catch(() => {});
     } else {
-      sendMessage("Queue is full (5 messages). Wait for the agent to finish.").catch(() => {});
+      sendMarkdown("⚠️ **Antrean Penuh** (maksimal 5 pesan). Mohon tunggu hingga sistem selesai memproses permintaan sebelumnya.").catch(() => {});
     }
     return;
   }
@@ -1392,13 +1424,13 @@ async function telegramHandler(msg) {
       const briefing = await generateBriefing();
       await sendHTML(briefing);
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
 
   if (text === "/help") {
-    await sendMessage(formatHelpText()).catch(() => {});
+    await sendMarkdown(formatHelpText()).catch(() => {});
     return;
   }
 
@@ -1406,33 +1438,45 @@ async function telegramHandler(msg) {
     try {
       const [wallet, positions] = await Promise.all([getWalletBalances(), getMyPositions({ force: true })]);
       const suffix = text === "/status" && positions.total_positions
-        ? `\n\nUse /positions for the numbered list.`
+        ? `\n\n💡 Gunakan /positions untuk melihat daftar posisi dengan nomor.`
         : "";
-      await sendMessage(`${formatWalletStatus(wallet, positions)}${suffix}`).catch(() => {});
+      await sendMarkdown(`${formatWalletStatus(wallet, positions)}${suffix}`).catch(() => {});
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
 
   if (text === "/config") {
-    await sendMessage(formatConfigSnapshot()).catch(() => {});
+    await sendMarkdown(formatConfigSnapshot()).catch(() => {});
     return;
   }
 
   if (text === "/positions") {
     try {
       const { positions, total_positions } = await getMyPositions({ force: true });
-      if (total_positions === 0) { await sendMessage("No open positions."); return; }
+      if (total_positions === 0) { await sendMarkdown("📭 **Tidak ada posisi terbuka saat ini.**"); return; }
       const cur = config.management.solMode ? "◎" : "$";
       const lines = positions.map((p, i) => {
-        const pnl = p.pnl_usd >= 0 ? `+${cur}${p.pnl_usd}` : `-${cur}${Math.abs(p.pnl_usd)}`;
+        const pnlSign = p.pnl_usd >= 0 ? "+" : "-";
+        const pnlUsdVal = Math.abs(p.pnl_usd).toFixed(2);
+        const feesVal = (p.unclaimed_fees_usd ?? 0).toFixed(2);
         const age = p.age_minutes != null ? `${p.age_minutes}m` : "?";
-        const oor = !p.in_range ? " ⚠️OOR" : "";
-        return `${i + 1}. ${p.pair} | ${cur}${p.total_value_usd} | PnL: ${pnl} | fees: ${cur}${p.unclaimed_fees_usd} | ${age}${oor}`;
+        const rangeStatus = p.in_range ? "🟢 In Range" : "⚠️ Out of Range";
+        return `${i + 1}. **${p.pair}**\n` +
+               `   • Nilai: ${cur}${p.total_value_usd.toFixed(2)}\n` +
+               `   • PnL: ${pnlSign}${cur}${pnlUsdVal} (${pnlSign}${p.pnl_pct.toFixed(2)}%)\n` +
+               `   • Fee Terkumpul: ${cur}${feesVal}\n` +
+               `   • Umur: ${age} • Status: ${rangeStatus}`;
       });
-      await sendMessage(`📊 Open Positions (${total_positions}):\n\n${lines.join("\n")}\n\n/close <n> to close | /set <n> <note> to set instruction`);
-    } catch (e) { await sendMessage(`Error: ${e.message}`).catch(() => {}); }
+      await sendMarkdown(
+        `📊 **Daftar Posisi Terbuka (${total_positions})**\n\n` +
+        `${lines.join("\n\n")}\n\n` +
+        `💡 Gunakan \`/pool <n>\` untuk melihat rincian.\n` +
+        `💡 Gunakan \`/close <n>\` untuk menutup posisi.\n` +
+        `💡 Gunakan \`/set <n> <instruksi>\` untuk mengatur instruksi khusus.`
+      ).catch(() => {});
+    } catch (e) { await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {}); }
     return;
   }
 
@@ -1441,20 +1485,25 @@ async function telegramHandler(msg) {
     try {
       const idx = parseInt(poolMatch[1]) - 1;
       const { positions } = await getMyPositions({ force: true });
-      if (idx < 0 || idx >= positions.length) { await sendMessage("Invalid number. Use /positions first."); return; }
+      if (idx < 0 || idx >= positions.length) { await sendMarkdown("⚠️ **Nomor posisi tidak valid.** Gunakan perintah /positions terlebih dahulu."); return; }
       const pos = positions[idx];
-      await sendMessage([
-        `${idx + 1}. ${pos.pair}`,
-        `Pool: ${pos.pool}`,
-        `Position: ${pos.position}`,
-        `Range: ${pos.lower_bin} → ${pos.upper_bin} | active ${pos.active_bin}`,
-        `PnL: ${pos.pnl_pct ?? "?"}% | fees: ${config.management.solMode ? "◎" : "$"}${pos.unclaimed_fees_usd ?? "?"}`,
-        `Value: ${config.management.solMode ? "◎" : "$"}${pos.total_value_usd ?? "?"}`,
-        `Age: ${pos.age_minutes ?? "?"}m | ${pos.in_range ? "IN RANGE" : `OOR ${pos.minutes_out_of_range ?? 0}m`}`,
-        pos.instruction ? `Note: ${pos.instruction}` : null,
+      const cur = config.management.solMode ? "◎" : "$";
+      const pnlSign = (pos.pnl_pct ?? 0) >= 0 ? "+" : "";
+      await sendMarkdown([
+        `🔍 **Detail Posisi #${idx + 1}: ${pos.pair}**`,
+        "",
+        `• **Alamat Pool:** \`${pos.pool}\``,
+        `• **Alamat Posisi:** \`${pos.position}\``,
+        `• **Rentang Bin:** ${pos.lower_bin} → ${pos.upper_bin} (Bin Aktif: ${pos.active_bin})`,
+        `• **Nilai Posisi:** ${cur}${(pos.total_value_usd ?? 0).toFixed(2)}`,
+        `• **Akumulasi Fee:** ${cur}${(pos.unclaimed_fees_usd ?? 0).toFixed(2)}`,
+        `• **PnL Saat Ini:** ${pnlSign}${(pos.pnl_pct ?? 0).toFixed(2)}%`,
+        `• **Umur Posisi:** ${pos.age_minutes ?? "?"} menit`,
+        `• **Status Range:** ${pos.in_range ? "🟢 Dalam Range" : `⚠️ Di Luar Range (${pos.minutes_out_of_range ?? 0} menit)`}`,
+        pos.instruction ? `• **Instruksi Khusus:** "${escapeHTML(pos.instruction)}"` : null,
       ].filter(Boolean).join("\n"));
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
@@ -1464,38 +1513,44 @@ async function telegramHandler(msg) {
     try {
       const idx = parseInt(closeMatch[1]) - 1;
       const { positions } = await getMyPositions({ force: true });
-      if (idx < 0 || idx >= positions.length) { await sendMessage("Invalid number. Use /positions first."); return; }
+      if (idx < 0 || idx >= positions.length) { await sendMarkdown("⚠️ **Nomor posisi tidak valid.** Gunakan perintah /positions terlebih dahulu."); return; }
       const pos = positions[idx];
-      await sendMessage(`Closing ${pos.pair}...`);
+      await sendMarkdown(`⏳ **Menutup posisi ${pos.pair}...**`);
       const result = await closePosition({ position_address: pos.position });
+      const cur = config.management.solMode ? "◎" : "$";
       if (result.success) {
         const closeTxs = result.close_txs?.length ? result.close_txs : result.txs;
-        const claimNote = result.claim_txs?.length ? `\nClaim txs: ${result.claim_txs.join(", ")}` : "";
-        await sendMessage(`✅ Closed ${pos.pair}\nPnL: ${config.management.solMode ? "◎" : "$"}${result.pnl_usd ?? "?"} | close txs: ${closeTxs?.join(", ") || "n/a"}${claimNote}`);
+        const claimNote = result.claim_txs?.length ? `\n• **Transaksi Klaim Fee:** \`${result.claim_txs.join(", ")}\`` : "";
+        await sendMarkdown(
+          `🔒 **Posisi Berhasil Ditutup**\n\n` +
+          `📌 **Pasangan:** ${pos.pair}\n` +
+          `📈 **PnL Akhir:** ${cur}${result.pnl_usd?.toFixed(2) ?? "?"} (${(result.pnl_pct ?? 0).toFixed(2)}%)\n` +
+          `⛓️ **Transaksi Tutup:** \`${closeTxs?.[0] || "n/a"}\`${claimNote}`
+        );
       } else {
-        await sendMessage(`❌ Close failed: ${JSON.stringify(result)}`);
+        await sendMarkdown(`❌ **Gagal menutup posisi:** \`${result.error || JSON.stringify(result)}\``);
       }
-    } catch (e) { await sendMessage(`Error: ${e.message}`).catch(() => {}); }
+    } catch (e) { await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {}); }
     return;
   }
 
   if (text === "/closeall") {
     try {
       const { positions } = await getMyPositions({ force: true });
-      if (!positions.length) { await sendMessage("No open positions."); return; }
-      await sendMessage(`Closing ${positions.length} position(s)...`);
+      if (!positions.length) { await sendMarkdown("📭 **Tidak ada posisi terbuka saat ini.**"); return; }
+      await sendMarkdown(`⏳ **Menutup seluruh posisi aktif (${positions.length} posisi)...**`);
       const results = [];
       for (const pos of positions) {
         try {
           const result = await closePosition({ position_address: pos.position });
-          results.push(`${pos.pair}: ${result.success ? "closed" : `failed (${result.error || "unknown"})`}`);
+          results.push(`• **${pos.pair}**: ${result.success ? "Berhasil ditutup" : `Gagal (${result.error || "unknown"})`}`);
         } catch (error) {
-          results.push(`${pos.pair}: failed (${error.message})`);
+          results.push(`• **${pos.pair}**: Gagal (${error.message})`);
         }
       }
-      await sendMessage(`Close-all finished.\n\n${results.join("\n")}`).catch(() => {});
+      await sendMarkdown(`🔒 **Hasil Penutupan Massal:**\n\n${results.join("\n")}`).catch(() => {});
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
@@ -1506,11 +1561,11 @@ async function telegramHandler(msg) {
       const idx = parseInt(setMatch[1]) - 1;
       const note = setMatch[2].trim();
       const { positions } = await getMyPositions({ force: true });
-      if (idx < 0 || idx >= positions.length) { await sendMessage("Invalid number. Use /positions first."); return; }
+      if (idx < 0 || idx >= positions.length) { await sendMarkdown("⚠️ **Nomor posisi tidak valid.** Gunakan perintah /positions terlebih dahulu."); return; }
       const pos = positions[idx];
       setPositionInstruction(pos.position, note);
-      await sendMessage(`✅ Note set for ${pos.pair}:\n"${note}"`);
-    } catch (e) { await sendMessage(`Error: ${e.message}`).catch(() => {}); }
+      await sendMarkdown(`✅ **Instruksi Khusus Disimpan**\n\n📌 **Pasangan:** ${pos.pair}\n📝 **Instruksi:** "${escapeHTML(note)}"`);
+    } catch (e) { await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {}); }
     return;
   }
 
@@ -1524,27 +1579,27 @@ async function telegramHandler(msg) {
         reason: "Telegram slash command /setcfg",
       });
       if (!result?.success) {
-        await sendMessage(`Config update failed.\nUnknown: ${(result?.unknown || []).join(", ") || "none"}`).catch(() => {});
+        await sendMarkdown(`❌ **Gagal memperbarui konfigurasi.**\nKunci tidak dikenal: \`${(result?.unknown || []).join(", ") || "none"}\``).catch(() => {});
         return;
       }
-      await sendMessage(`✅ Updated ${key} = ${JSON.stringify(value)}`).catch(() => {});
+      await sendMarkdown(`✅ **Konfigurasi Diperbarui**\n\n⚙️ \`${key}\` = \`${JSON.stringify(value)}\``).catch(() => {});
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
 
   if (text === "/screen") {
     try {
-      await sendMessage(await runDeterministicScreen(5)).catch(() => {});
+      await sendMarkdown(await runDeterministicScreen(5)).catch(() => {});
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
 
   if (text === "/candidates") {
-    await sendMessage(describeLatestCandidates(5)).catch(() => {});
+    await sendMarkdown(describeLatestCandidates(5)).catch(() => {});
     return;
   }
 
@@ -1554,18 +1609,19 @@ async function telegramHandler(msg) {
       const idx = parseInt(deployMatch[1]) - 1;
       const { candidate, result, deployAmount, binsBelow } = await deployLatestCandidate(idx);
       const coverage = result.range_coverage
-        ? `Range: ${fmtPct(result.range_coverage.downside_pct)} downside | ${fmtPct(result.range_coverage.upside_pct)} upside`
-        : `Strategy: ${config.strategy.strategy} | binsBelow: ${binsBelow}`;
-      await sendMessage([
-        `✅ Deployed ${candidate.name}`,
-        `Pool: ${candidate.pool}`,
-        `Amount: ${deployAmount} SOL`,
-        coverage,
-        `Position: ${result.position || "n/a"}`,
-        result.txs?.length ? `Tx: ${result.txs[0]}` : null,
+        ? `Downside: ${fmtPct(result.range_coverage.downside_pct)} • Upside: ${fmtPct(result.range_coverage.upside_pct)}`
+        : `Strategi: ${config.strategy.strategy} (Bins Below: ${binsBelow})`;
+      await sendMarkdown([
+        `🚀 **Posisi Baru Berhasil Dibuka**`,
+        "",
+        `📌 **Pasangan:** ${candidate.name}`,
+        `💳 **Alokasi:** ${deployAmount} SOL`,
+        `📈 **Rentang Cakupan:** ${coverage}`,
+        `🔗 **Alamat Posisi:** \`${result.position || "n/a"}\``,
+        result.txs?.length ? `⛓️ **Transaksi:** \`${result.txs[0]}\`` : null,
       ].filter(Boolean).join("\n")).catch(() => {});
     } catch (e) {
-      await sendMessage(`Error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
@@ -1573,7 +1629,7 @@ async function telegramHandler(msg) {
   if (text === "/pause") {
     stopCronJobs();
     cronStarted = false;
-    await sendMessage("⏸ Paused autonomous cycles. Telegram control still works. Use /resume to start again.").catch(() => {});
+    await sendMarkdown("⏸ **Siklus Otomatis Ditangguhkan.** Kontrol manual Telegram tetap aktif. Gunakan /resume untuk mengaktifkan kembali.").catch(() => {});
     return;
   }
 
@@ -1583,9 +1639,9 @@ async function telegramHandler(msg) {
       timers.managementLastRun = Date.now();
       timers.screeningLastRun = Date.now();
       startCronJobs();
-      await sendMessage("▶️ Autonomous cycles resumed.").catch(() => {});
+      await sendMarkdown("▶️ **Siklus Otomatis Dijalankan Kembali.**").catch(() => {});
     } else {
-      await sendMessage("Autonomous cycles are already running.").catch(() => {});
+      await sendMarkdown("⚠️ **Siklus otomatis sudah berjalan.**").catch(() => {});
     }
     return;
   }
@@ -1595,7 +1651,7 @@ async function telegramHandler(msg) {
       const enabled = isHiveMindEnabled();
       const agentId = ensureAgentId();
       if (!enabled) {
-        await sendMessage(`HiveMind: disabled\nAgent ID: ${agentId}\nSet hiveMindApiKey to connect.`).catch(() => {});
+        await sendMarkdown(`🧠 **HiveMind:** Nonaktif\n🆔 **Agent ID:** \`${agentId}\`\n💡 Atur \`hiveMindApiKey\` di konfigurasi untuk menyambungkan.`).catch(() => {});
         return;
       }
       const isManualPull = text === "/hive pull";
@@ -1605,18 +1661,20 @@ async function telegramHandler(msg) {
         (pullMode === "auto" || isManualPull) ? pullHiveMindLessons(12) : Promise.resolve(null),
         (pullMode === "auto" || isManualPull) ? pullHiveMindPresets() : Promise.resolve(null),
       ]);
-      await sendMessage([
-        "HiveMind: enabled",
-        `Agent ID: ${agentId}`,
-        `URL: ${config.hiveMind.url}`,
-        `Pull mode: ${pullMode}`,
-        `Register: ${registerResult ? "ok" : "warn"}`,
-        `Shared lessons: ${Array.isArray(lessons) ? lessons.length : (pullMode === "manual" ? "manual" : 0)}`,
-        `Presets: ${Array.isArray(presets) ? presets.length : (pullMode === "manual" ? "manual" : 0)}`,
-        isManualPull ? "Manual pull: completed" : null,
-      ].join("\n")).catch(() => {});
+      await sendMarkdown([
+        "🧠 **Status Koneksi HiveMind**",
+        "",
+        `• **Status:** Tersambung`,
+        `• **Agent ID:** \`${agentId}\``,
+        `• **Endpoint:** \`${config.hiveMind.url}\``,
+        `• **Mode Sinkronisasi:** \`${pullMode}\``,
+        `• **Pendaftaran Agen:** ${registerResult ? "✅ Berhasil" : "⚠️ Peringatan"}`,
+        `• **Pembelajaran Bersama (Lessons):** ${Array.isArray(lessons) ? lessons.length : (pullMode === "manual" ? "manual" : 0)}`,
+        `• **Preset Aktif:** ${Array.isArray(presets) ? presets.length : (pullMode === "manual" ? "manual" : 0)}`,
+        isManualPull ? "\n✨ **Sinkronisasi manual berhasil diselesaikan.**" : null,
+      ].filter(Boolean).join("\n")).catch(() => {});
     } catch (e) {
-      await sendMessage(`HiveMind error: ${e.message}`).catch(() => {});
+      await sendMarkdown(`❌ **Kesalahan HiveMind:** \`${escapeHTML(e.message)}\``).catch(() => {});
     }
     return;
   }
@@ -1637,10 +1695,10 @@ async function telegramHandler(msg) {
     });
     appendHistory(text, content);
     if (liveMessage) await liveMessage.finalize(stripThink(content));
-    else await sendMessage(stripThink(content));
+    else await sendMarkdown(stripThink(content));
   } catch (e) {
     if (liveMessage) await liveMessage.fail(e.message).catch(() => {});
-    else await sendMessage(`Error: ${e.message}`).catch(() => {});
+    else await sendMarkdown(`❌ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
   } finally {
     busy = false;
     refreshPrompt();
