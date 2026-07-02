@@ -133,7 +133,7 @@ PRIORITY ORDER for strategy and bins:
 
 HARD RULES:
 - Never use 'curve'.
-- Bin Step: Only deploy in pools with bin_step between 80 and 125.
+- Bin Step: Only deploy in pools that pass the configured minBinStep/maxBinStep thresholds.
 - Volatility must be positive. If volatility is 0, null, or missing, do not deploy.
 - Range must cover at least 35 total bins. Never deploy 1-bin/tiny ranges.
 - For single-side SOL deploys (amount_y only, amount_x=0), do not request upside exposure:
@@ -192,6 +192,8 @@ WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`,
           volatility: { type: "number", description: "Pool volatility at deploy time, sourced from max(screening timeframe, 30m)" },
           fee_tvl_ratio: { type: "number", description: "fee/TVL ratio at deploy time" },
           organic_score: { type: "number", description: "Base token organic score at deploy time" },
+          top10_pct: { type: "number", description: "Top-10 holder concentration percentage at deploy time, when available" },
+          migration_age_hours: { type: "number", description: "Pool migration age in hours, when available" },
           initial_value_usd: { type: "number", description: "Estimated USD value being deployed" }
         },
         required: ["pool_address"]
@@ -202,6 +204,45 @@ WARNING: This executes a real on-chain transaction. Check DRY_RUN mode.`,
   // ═══════════════════════════════════════════
   //  POSITION MANAGEMENT TOOLS
   // ═══════════════════════════════════════════
+  {
+    type: "function",
+    function: {
+      name: "deploy_rebound_position",
+      description: `Open a Special Mode "Rebound" DLMM position for hyped tokens dumping hard but still liquid.
+Use ONLY when a candidate includes special_mode=rebound and rebound_signal.triggered=true.
+
+Rebound rules:
+- Entry requires a sharp 1h/4h drop, live volume, non-declining volume trend, min TVL/liquidity, and hype/social signal.
+- Position size must remain small and respect specialModes.rebound caps.
+- Paper mode models a 50/50 BidAsk + Spot composite in one position.
+- Live mode is blocked by default with dryRunOnly=true. If live is explicitly enabled, amount_x/base-token inventory must already be available; do not buy base token unless the user explicitly confirmed that capital action.
+
+Exit plan is stored on the position: stopLossPct, takeProfitPct, and maxHoldMinutes.`,
+      parameters: {
+        type: "object",
+        properties: {
+          pool_address: { type: "string", description: "The DLMM pool address to LP in" },
+          amount_y: { type: "number", description: "Amount of quote token/SOL to deploy. Omit to use rebound capped sizing." },
+          amount_sol: { type: "number", description: "Alias for amount_y." },
+          amount_x: { type: "number", description: "Base token amount for live dual-sided rebound deploy. Omit/0 in dry-run paper mode." },
+          pool_name: { type: "string", description: "Human-readable pool name" },
+          base_mint: { type: "string", description: "Base token mint address" },
+          bin_step: { type: "number", description: "Pool bin step" },
+          base_fee: { type: "number", description: "Pool base fee percentage" },
+          volatility: { type: "number", description: "Pool volatility at deploy time" },
+          fee_tvl_ratio: { type: "number", description: "fee/TVL ratio at deploy time" },
+          organic_score: { type: "number", description: "Base token organic score at deploy time" },
+          initial_value_usd: { type: "number", description: "Estimated USD value being deployed" },
+          upper_range_pct: { type: "number", description: "Aggressive upside range target, default from config (100-200% typical)." },
+          ath_price: { type: "number", description: "Previous ATH price if known. Preferred upper target when above current price." },
+          max_price: { type: "number", description: "Pool max/ATH-ish price from discovery data if known." },
+          rebound_signal: { type: "object", description: "The rebound_signal object from screening candidate." }
+        },
+        required: ["pool_address"]
+      }
+    }
+  },
+
   {
     type: "function",
     function: {
@@ -386,10 +427,15 @@ Changes persist to user-config.json and take effect immediately — no restart n
 
 VALID KEYS (use EXACTLY these key names, nothing else):
 Screening: minFeeActiveTvlRatio, minTvl, maxTvl, minVolume, minOrganic, minQuoteOrganic, minHolders, minMcap, maxMcap, minBinStep, maxBinStep, timeframe, category, minTokenFeesSol, excludeHighSupplyConcentration, allowedLaunchpads, blockedLaunchpads
+Screening sources: externalSourceMode, externalResolveLimit, externalPoolMinTvl, birdeyeTrendingEnabled, birdeyeApiKey, birdeyeTrendingLimit, dexscreenerBoostsEnabled, dexscreenerBoostsLimit
 Management: minClaimAmount, outOfRangeBinsToClose, outOfRangeWaitMinutes, oorCooldownTriggerCount, oorCooldownHours, repeatDeployCooldownEnabled, repeatDeployCooldownTriggerCount, repeatDeployCooldownHours, repeatDeployCooldownScope, repeatDeployCooldownMinFeeEarnedPct, minVolumeToRebalance, stopLossPct, takeProfitPct, minSolToOpen, deployAmountSol, gasReserve, positionSizePct
 Risk: maxPositions, maxDeployAmount
 Schedule: managementIntervalMin, screeningIntervalMin
+Fast scanner: fastScannerEnabled, fastScannerAutoDeploy, fastScannerTimeframe, fastScannerPollIntervalSec, fastScannerWatchlistLimit, fastScannerCandidateLimit, fastScannerWatchlistRefreshMin, fastScannerWatchlistCategory, fastScannerWatchlistMinTvl, fastScannerWatchlistMaxTvl, fastScannerWatchlistMinVolume, fastScannerWatchlistMinOrganic, fastScannerWatchlistMinQuoteOrganic, fastScannerWatchlistMinHolders, fastScannerWatchlistMinMcap, fastScannerWatchlistMaxMcap, fastScannerWatchlistMinBinStep, fastScannerWatchlistMaxBinStep, fastScannerWatchlistMinFeeActiveTvlRatio, fastScannerRollingWindowSec, fastScannerMaxConcurrentRequests, fastScannerMinSamples, fastScannerMinVolume5mUsd, fastScannerVolumeSpikeRatio, fastScannerMinVolumeDeltaUsd, fastScannerMinSwapCount5m, fastScannerSwapCountSpikeRatio, fastScannerMinSwapCountDelta, fastScannerBuySellImbalanceRatio, fastScannerMinPriceChangePct, fastScannerMinTriggerSignals, fastScannerRequireVolumeSpike, fastScannerTriggerCooldownMin
+Telegram: telegramQuietMode, telegramNotifyScreeningStart, telegramNotifyManagementStart, telegramNotifyNoCandidate, telegramNotifyNoPositionManagement, telegramNotifyAiSkipped, telegramDuplicateCooldownMin, telegramNoCandidateDigestEvery, telegramCompactNoDeploy
 Models: managementModel, screeningModel, generalModel
+Learning AI: learningAiEnabled, learningAiBaseUrl, learningAiApiKey, learningAiModel
+Paper: paperTradingEnabled, paperLearningWeight, paperRequiresWalletBalance, paperInitialBalanceSol
 Strategy: minBinsBelow, maxBinsBelow, defaultBinsBelow (legacy binsBelow maps to maxBinsBelow)
 
 Reason is optional but helpful — logged as a lesson when provided.`,

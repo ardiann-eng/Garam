@@ -49,6 +49,29 @@ const DEFAULT_STRATEGIES = {
     exit: { notes: "When OOR downside: close_position(skip_swap=true) → redeploy token-only bid-ask at new lower price. Do NOT swap to SOL. Full close only when token dead or after N re-seeds with declining performance." },
     best_for: "Riding volatile tokens down without cutting losses. DCA out via LP.",
   },
+  single_sided_sol_migrated_pumpfun: {
+    id: "single_sided_sol_migrated_pumpfun",
+    name: "Single-Sided SOL Migrated Pump.fun",
+    author: "meridian",
+    lp_strategy: "bid_ask",
+    token_criteria: {
+      notes: "Pump.fun tokens newly migrated to a Meteora DLMM pool, with real TVL, volume, holders, organic score, and acceptable holder concentration.",
+    },
+    entry: {
+      condition: "Deploy SOL-only below the active bin after the migrated Pump.fun screening profile passes.",
+      single_side: "sol",
+      notes: "Use amount_y/amount_sol only, amount_x=0, bins_above=0. This behaves like limit-style downside liquidity rather than buying the token upfront.",
+    },
+    range: {
+      type: "downside_bid_ask",
+      bins_below_pct: 100,
+      notes: "All liquidity below active bin. Wider range for higher volatility; never use upside bins for single-side SOL deploys.",
+    },
+    exit: {
+      notes: "Keep dry-run until enough samples exist. Close on stop-loss, stale/low yield, excessive out-of-range time, or holder/volume quality deterioration.",
+    },
+    best_for: "Paper-testing newly migrated Pump.fun pools while limiting initial exposure to SOL-side downside entries.",
+  },
   fee_compounding: {
     id: "fee_compounding",
     name: "Fee Compounding",

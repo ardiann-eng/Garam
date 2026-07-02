@@ -20,12 +20,18 @@ import {
   recordClaim,
   recordClose,
   getTrackedPosition,
+  getOpenPaperPositions,
+  getPaperWalletSummary,
+  debitPaperWallet,
+  creditPaperWallet,
   minutesOutOfRange,
   syncOpenPositions,
+  getDualGroupPositions,
+  getDualGroupSiblings,
 } from "../state.js";
 import { recordPerformance } from "../lessons.js";
 import { isBaseMintOnCooldown, isPoolOnCooldown } from "../pool-memory.js";
-import { normalizeMint } from "./wallet.js";
+import { getWalletBalances, swapToken, normalizeMint } from "./wallet.js";
 import { appendDecision } from "../decision-log.js";
 import { agentMeridianJson, getAgentIdForRequests, getAgentMeridianHeaders } from "./agent-meridian.js";
 import { getAndClearStagedSignals } from "../signal-tracker.js";
@@ -435,6 +441,215 @@ async function getPoolMetadata(poolAddress) {
   }
 }
 
+function isPaperTradingEnabled() {
+  return process.env.DRY_RUN === "true" && config.paper?.enabled !== false;
+}
+
+function makePaperPositionAddress(poolAddress) {
+  return `paper_${Date.now()}_${String(poolAddress).slice(0, 8)}`;
+}
+
+async function estimateInitialUsd(amountSol) {
+  const wallet = await getWalletBalances().catch(() => null);
+  const solPrice = Number(wallet?.sol_price || 0);
+  return solPrice > 0 ? amountSol * solPrice : amountSol;
+}
+
+async function resolvePaperInitialUsd(initialValueUsd, amountSol, label = "deploy") {
+  const estimated = await estimateInitialUsd(amountSol);
+  const provided = Number(initialValueUsd);
+  if (!Number.isFinite(provided) || provided <= 0) return estimated;
+
+  const solAmount = Math.max(0, Number(amountSol) || 0);
+  const estimateLooksUsd = Number.isFinite(estimated) && estimated > solAmount * 10;
+  const maxReasonable = estimateLooksUsd
+    ? estimated * 5
+    : Math.max(estimated * 5, solAmount * 1000, 1);
+
+  if (provided > maxReasonable) {
+    log(
+      "paper_warn",
+      `Ignoring suspicious initial_value_usd=${provided} for ${label}; estimated position value=${estimated}. Use entry_tvl for pool TVL metadata.`,
+    );
+    return estimated;
+  }
+
+  return provided;
+}
+
+async function buildPaperPositionView(tracked) {
+  const { getPriceOfBinByBinId } = await getDLMM();
+  const pool = await getPool(tracked.pool);
+  const activeBin = await pool.getActiveBin();
+  const binStep = tracked.bin_step || pool.lbPair.binStep;
+  const currentPrice = Number(getPriceOfBinByBinId(activeBin.binId, binStep).toString());
+  const entryPrice = Number(tracked.paper_entry_price || tracked.entry_price || currentPrice);
+  const lowerBin = tracked.bin_range?.min ?? null;
+  const upperBin = tracked.bin_range?.max ?? null;
+  const entryActiveBin = tracked.paper_entry_active_bin ?? tracked.active_bin_at_deploy ?? activeBin.binId;
+  const binsBelow = Math.max(1, Number(tracked.bin_range?.bins_below ?? entryActiveBin - lowerBin ?? 1));
+  const inRange = lowerBin != null && upperBin != null
+    ? activeBin.binId >= lowerBin && activeBin.binId <= upperBin
+    : true;
+
+  const initialUsd = Number(tracked.initial_value_usd || 0);
+  const downsideBinsMoved = Math.max(0, entryActiveBin - activeBin.binId);
+  const exposure = Math.min(1, downsideBinsMoved / binsBelow);
+  const rawPriceChangePct = entryPrice > 0 ? ((currentPrice - entryPrice) / entryPrice) * 100 : 0;
+  const pricePnlPct = rawPriceChangePct < 0 ? rawPriceChangePct * exposure : 0;
+  const ageMinutes = tracked.deployed_at
+    ? Math.floor((Date.now() - new Date(tracked.deployed_at).getTime()) / 60000)
+    : null;
+  const feeRatio = Math.max(0, Number(tracked.initial_fee_tvl_24h ?? tracked.fee_tvl_ratio ?? 0));
+  // Phase 3B: Use cumulative in-range minutes for accurate fee estimation
+  const inRangeMinutes = tracked.cumulative_in_range_minutes ?? ageMinutes ?? 0;
+  const estimatedFeesUsd = initialUsd * feeRatio * (inRangeMinutes / 1440);
+  const pricePnlUsd = initialUsd * (pricePnlPct / 100);
+  const pnlUsd = pricePnlUsd + estimatedFeesUsd;
+  const pnlPct = initialUsd > 0 ? (pnlUsd / initialUsd) * 100 : 0;
+  const totalValueUsd = Math.max(0, initialUsd + pricePnlUsd + estimatedFeesUsd);
+
+  return {
+    position: tracked.position,
+    pool: tracked.pool,
+    pair: tracked.pool_name || tracked.pool,
+    base_mint: tracked.base_mint || null,
+    lower_bin: lowerBin,
+    upper_bin: upperBin,
+    active_bin: activeBin.binId,
+    in_range: inRange,
+    unclaimed_fees_usd: roundNum(estimatedFeesUsd, 4),
+    total_value_usd: roundNum(totalValueUsd, 4),
+    total_value_true_usd: roundNum(totalValueUsd, 4),
+    collected_fees_usd: tracked.total_fees_claimed_usd || 0,
+    collected_fees_true_usd: tracked.total_fees_claimed_usd || 0,
+    pnl_usd: roundNum(pnlUsd, 4),
+    pnl_true_usd: roundNum(pnlUsd, 4),
+    pnl_pct: roundNum(pnlPct, 2),
+    pnl_pct_derived: roundNum(pnlPct, 2),
+    pnl_pct_diff: 0,
+    pnl_pct_suspicious: false,
+    unclaimed_fees_true_usd: roundNum(estimatedFeesUsd, 4),
+    fee_per_tvl_24h: roundNum(feeRatio * 100, 2),
+    age_minutes: ageMinutes,
+    minutes_out_of_range: minutesOutOfRange(tracked.position),
+    instruction: tracked.instruction ?? null,
+    paper: true,
+    source: "paper",
+    paper_entry_price: entryPrice,
+    paper_current_price: currentPrice,
+    paper_price_pnl_usd: roundNum(pricePnlUsd, 4),
+    paper_estimated_fees_usd: roundNum(estimatedFeesUsd, 4),
+  };
+}
+
+async function getPaperPositionViews() {
+  if (config.paper?.enabled === false) return [];
+  const paperPositions = getOpenPaperPositions();
+  const results = await Promise.allSettled(paperPositions.map(buildPaperPositionView));
+  return results
+    .filter((result) => result.status === "fulfilled")
+    .map((result) => result.value);
+}
+
+async function appendPaperPositions(result, includePaper = true) {
+  if (!includePaper) return result;
+  const paperPositions = await getPaperPositionViews().catch((error) => {
+    log("positions_warn", `Paper position refresh failed: ${error.message}`);
+    return [];
+  });
+  if (paperPositions.length === 0) return result;
+  const livePositions = Array.isArray(result?.positions) ? result.positions : [];
+  return {
+    ...result,
+    positions: [...livePositions, ...paperPositions],
+    total_positions: livePositions.length + paperPositions.length,
+    paper_positions: paperPositions.length,
+  };
+}
+
+async function closePaperPosition(tracked, reason) {
+  const snapshot = await buildPaperPositionView(tracked);
+  recordClose(tracked.position, reason || "paper close", {
+    paper_closed_pnl_pct: snapshot.pnl_pct,
+    paper_closed_pnl_usd: snapshot.pnl_true_usd,
+    paper_closed_final_value_usd: snapshot.total_value_true_usd,
+  });
+  const paperWallet = creditPaperWallet({
+    position: tracked.position,
+    pool_name: tracked.pool_name || tracked.pool,
+    amount_sol: tracked.amount_sol,
+    pnl_pct: snapshot.pnl_pct,
+    pnl_usd: snapshot.pnl_true_usd,
+    final_value_usd: snapshot.total_value_true_usd,
+    initialBalanceSol: config.paper?.initialBalanceSol ?? 1,
+  });
+
+  const deployedAt = new Date(tracked.deployed_at).getTime();
+  const minutesHeld = Math.max(0, Math.floor((Date.now() - deployedAt) / 60000));
+  const minutesOOR = tracked.out_of_range_since
+    ? Math.floor((Date.now() - new Date(tracked.out_of_range_since).getTime()) / 60000)
+    : 0;
+
+  await recordPerformance({
+    position: tracked.position,
+    pool: tracked.pool,
+    pool_name: tracked.pool_name || tracked.pool,
+    base_mint: tracked.base_mint || null,
+    strategy: tracked.strategy,
+    bin_range: tracked.bin_range,
+    bin_step: tracked.bin_step || null,
+    volatility: tracked.volatility ?? null,
+    fee_tvl_ratio: tracked.fee_tvl_ratio || null,
+    organic_score: tracked.organic_score || null,
+    amount_sol: tracked.amount_sol,
+    fees_earned_usd: 0,
+    final_value_usd: snapshot.total_value_true_usd,
+    initial_value_usd: tracked.initial_value_usd || snapshot.total_value_true_usd,
+    minutes_in_range: Math.max(0, minutesHeld - minutesOOR),
+    minutes_held: minutesHeld,
+    close_reason: `[PAPER] ${reason || "paper close"}`,
+    signal_snapshot: tracked.signal_snapshot || null,
+    entry_mcap: tracked.entry_mcap ?? null,
+    entry_tvl: tracked.entry_tvl ?? null,
+    entry_volume: tracked.entry_volume ?? null,
+    entry_holders: tracked.entry_holders ?? null,
+    paper: true,
+    learning_weight: config.paper?.learningWeight ?? 0.35,
+  });
+
+  appendDecision({
+    type: "close",
+    actor: "MANAGER",
+    pool: tracked.pool,
+    pool_name: tracked.pool_name || tracked.pool,
+    position: tracked.position,
+    summary: `Paper closed at ${snapshot.pnl_pct.toFixed(2)}%`,
+    reason: reason || "paper close",
+    risks: ["paper trade; no execution/slippage modeled"],
+    metrics: {
+      paper: true,
+      pnl_pct: snapshot.pnl_pct,
+      pnl_usd: snapshot.pnl_true_usd,
+      initial_value_usd: tracked.initial_value_usd,
+      final_value_usd: snapshot.total_value_true_usd,
+    },
+  });
+
+  return {
+    success: true,
+    dry_run: true,
+    paper: true,
+    position: tracked.position,
+    pool: tracked.pool,
+    pool_name: tracked.pool_name,
+    pnl_usd: snapshot.pnl_true_usd,
+    pnl_pct: snapshot.pnl_pct,
+    paper_wallet: paperWallet,
+    message: "PAPER position closed and recorded for learning",
+  };
+}
+
 // ─── Get Active Bin ────────────────────────────────────────────
 export async function getActiveBin({ pool_address }) {
   pool_address = normalizeMint(pool_address);
@@ -449,6 +664,479 @@ export async function getActiveBin({ pool_address }) {
 }
 
 // ─── Deploy Position ───────────────────────────────────────────
+function computeReboundDeployAmount(walletSol, requestedAmount = null) {
+  const r = config.specialModes?.rebound || {};
+  if (requestedAmount != null) {
+    const amount = Number(requestedAmount);
+    return Number.isFinite(amount) && amount > 0 ? amount : 0;
+  }
+  const maxByPct = Math.max(0, Number(walletSol || 0) * Number(r.maxPositionSizePct ?? 0.07));
+  const maxByConfig = Math.max(0, Number(r.maxDeployAmountSol ?? 0.5));
+  const fallback = Math.max(0.01, Math.min(maxByConfig, maxByPct || maxByConfig));
+  return Number(fallback.toFixed(4));
+}
+
+export async function deployReboundPosition({
+  pool_address,
+  amount_sol,
+  amount_y,
+  amount_x,
+  pool_name,
+  base_mint,
+  bin_step,
+  base_fee,
+  volatility,
+  fee_tvl_ratio,
+  organic_score,
+  initial_value_usd,
+  entry_mcap,
+  entry_tvl,
+  entry_volume,
+  entry_holders,
+  rebound_signal,
+  upper_range_pct,
+  ath_price,
+  max_price,
+}) {
+  const r = config.specialModes?.rebound || {};
+  if (!r.enabled) {
+    return { success: false, blocked: true, error: "Rebound Mode is disabled in config.specialModes.rebound." };
+  }
+
+  pool_address = normalizeMint(pool_address);
+  if (isPoolOnCooldown(pool_address)) return { success: false, blocked: true, error: "Pool on cooldown." };
+
+  const { StrategyType, getBinIdFromPrice, getPriceOfBinByBinId } = await getDLMM();
+  const pool = await getPool(pool_address);
+  const tokenXMint = pool.lbPair.tokenXMint.toString();
+  const tokenYMint = pool.lbPair.tokenYMint.toString();
+  if (isBaseMintOnCooldown(tokenXMint)) return { success: false, blocked: true, error: "Base token on cooldown." };
+
+  const activeBin = await pool.getActiveBin();
+  const actualBinStep = pool.lbPair.binStep;
+  const activePrice = Number(getPriceOfBinByBinId(activeBin.binId, actualBinStep).toString());
+  const configuredUpperPct = Number(upper_range_pct ?? r.upperRangePct ?? 150);
+  const athCandidate = r.preferAthUpperRange ? Number(ath_price ?? max_price ?? 0) : 0;
+  const upperTargetPrice = athCandidate > activePrice
+    ? athCandidate
+    : activePrice * (1 + Math.max(0, configuredUpperPct) / 100);
+  const minBinId = activeBin.binId;
+  const maxBinId = Math.max(
+    minBinId + MIN_SAFE_BINS_BELOW,
+    getBinIdFromPrice(upperTargetPrice, actualBinStep, false),
+  );
+  const totalBins = maxBinId - minBinId;
+  const minPrice = Number(getPriceOfBinByBinId(minBinId, actualBinStep).toString());
+  const maxPriceValue = Number(getPriceOfBinByBinId(maxBinId, actualBinStep).toString());
+  const upsideCoveragePct = activePrice > 0 ? ((maxPriceValue - activePrice) / activePrice) * 100 : null;
+  const totalWidthPct = minPrice > 0 ? ((maxPriceValue - minPrice) / minPrice) * 100 : null;
+  const groupId = `rebound_${Date.now()}_${pool_address.slice(0, 8)}`;
+
+  const balanceSource = process.env.DRY_RUN === "true" && config.paper?.enabled !== false
+    ? getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1)
+    : await getWalletBalances();
+  const walletSol = Number(balanceSource?.balance_sol ?? balanceSource?.sol ?? 0);
+  const finalAmountY = Number(amount_y ?? amount_sol ?? computeReboundDeployAmount(walletSol));
+  const finalAmountX = Number(amount_x ?? 0);
+  const maxAllowed = Math.min(Number(r.maxDeployAmountSol ?? finalAmountY), Number(config.risk.maxDeployAmount ?? finalAmountY));
+
+  if (!Number.isFinite(finalAmountY) || finalAmountY <= 0) {
+    return { success: false, blocked: true, error: "Invalid rebound amount_y/amount_sol." };
+  }
+  if (finalAmountY > maxAllowed) {
+    return { success: false, blocked: true, error: `Rebound amount ${finalAmountY} SOL exceeds cap ${maxAllowed} SOL.` };
+  }
+
+  const reboundPlan = {
+    stopLossPct: Number(r.stopLossPct ?? -18),
+    takeProfitPct: Number(r.takeProfitPct ?? 25),
+    maxHoldMinutes: Number(r.maxHoldMinutes ?? 180),
+    bidAskAllocationPct: Number(r.bidAskAllocationPct ?? 50),
+    spotAllocationPct: Number(r.spotAllocationPct ?? 50),
+    upperRangePct: configuredUpperPct,
+    rebound_signal: rebound_signal || null,
+  };
+
+  if (process.env.DRY_RUN === "true") {
+    if (isPaperTradingEnabled()) {
+      const paperPosition = makePaperPositionAddress(pool_address);
+      const paperInitialUsd = await resolvePaperInitialUsd(initial_value_usd, finalAmountY, "rebound deploy");
+      const paperWallet = debitPaperWallet({
+        position: paperPosition,
+        pool_name,
+        amount_sol: finalAmountY,
+        initial_value_usd: paperInitialUsd,
+        initialBalanceSol: config.paper?.initialBalanceSol ?? 1,
+      });
+
+      trackPosition({
+        position: paperPosition,
+        pool: pool_address,
+        pool_name,
+        base_mint: base_mint || tokenXMint,
+        strategy: "rebound_composite",
+        bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, bins_below: 0, bins_above: totalBins },
+        bin_step: actualBinStep,
+        volatility: volatility == null ? null : Number(volatility),
+        fee_tvl_ratio,
+        organic_score,
+        amount_sol: finalAmountY,
+        amount_x: finalAmountX,
+        active_bin: activeBin.binId,
+        initial_value_usd: paperInitialUsd,
+        entry_mcap,
+        entry_tvl,
+        entry_volume,
+        entry_holders,
+        special_mode: "rebound",
+        rebound_group_id: groupId,
+        rebound_plan: reboundPlan,
+        paper: true,
+        paper_entry_price: activePrice,
+        paper_current_price: activePrice,
+        paper_entry_active_bin: activeBin.binId,
+      });
+
+      appendDecision({
+        type: "deploy",
+        actor: "SCREENER",
+        pool: pool_address,
+        pool_name,
+        position: paperPosition,
+        summary: `Paper opened rebound composite ${finalAmountY} SOL`,
+        reason: `Rebound Mode: ${rebound_signal?.reason || "drop + volume trigger"}; BidAsk/Spot ${reboundPlan.bidAskAllocationPct}/${reboundPlan.spotAllocationPct}`,
+        risks: [
+          `stop-loss ${reboundPlan.stopLossPct}%`,
+          `take-profit ${reboundPlan.takeProfitPct}%`,
+          `time exit ${reboundPlan.maxHoldMinutes}m`,
+          "paper trade; live swap/token inventory not simulated",
+        ],
+        metrics: {
+          special_mode: "rebound",
+          rebound_group_id: groupId,
+          amount_sol: finalAmountY,
+          active_bin: activeBin.binId,
+          min_bin: minBinId,
+          max_bin: maxBinId,
+          upside_pct: upsideCoveragePct,
+          width_pct: totalWidthPct,
+        },
+      });
+
+      _positionsCacheAt = 0;
+      log("rebound", `PAPER deploy ${pool_name || pool_address}: ${finalAmountY} SOL, range ${minBinId}->${maxBinId}, group=${groupId}`);
+      return {
+        success: true,
+        dry_run: true,
+        paper: true,
+        position: paperPosition,
+        pool: pool_address,
+        pool_name,
+        special_mode: "rebound",
+        rebound_group_id: groupId,
+        strategy: "rebound_composite",
+        allocation: { bid_ask_pct: reboundPlan.bidAskAllocationPct, spot_pct: reboundPlan.spotAllocationPct },
+        bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId },
+        price_range: { min: minPrice, max: maxPriceValue },
+        range_coverage: { downside_pct: 0, upside_pct: upsideCoveragePct, width_pct: totalWidthPct, active_price: activePrice },
+        risk: reboundPlan,
+        amount_x: finalAmountX,
+        amount_y: finalAmountY,
+        paper_wallet: paperWallet,
+        sdk_confirmation: "SDK exposes addLiquidityByStrategy for an existing position with strategyType per call; paper models BidAsk + Spot in one position.",
+        message: "DRY RUN PAPER - rebound composite position opened in state.json",
+      };
+    }
+
+    return {
+      dry_run: true,
+      would_deploy: {
+        pool_address,
+        special_mode: "rebound",
+        amount_y: finalAmountY,
+        amount_x: finalAmountX,
+        min_bin: minBinId,
+        max_bin: maxBinId,
+        allocation: reboundPlan,
+      },
+      message: "DRY RUN - no transaction sent",
+    };
+  }
+
+  if (r.dryRunOnly !== false) {
+    return { success: false, blocked: true, error: "Rebound live deploy blocked by specialModes.rebound.dryRunOnly=true." };
+  }
+  if (!Number.isFinite(finalAmountX) || finalAmountX <= 0) {
+    return {
+      success: false,
+      blocked: true,
+      error: "Live rebound composite needs amount_x/base-token inventory. Buy/swap confirmation must be handled before deploy.",
+      required_action: {
+        buy_base_token: tokenXMint,
+        quote_token: tokenYMint,
+        reason: "Upside range above active bin cannot be safely created as SOL-only deploy.",
+      },
+    };
+  }
+
+  await assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, maxBinId);
+
+  const wallet = getWallet();
+  const newPosition = Keypair.generate();
+  const mintInfo = await getConnection().getParsedAccountInfo(new PublicKey(tokenXMint));
+  const decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
+  const bidAskPct = Math.max(0, Number(r.bidAskAllocationPct ?? 50));
+  const spotPct = Math.max(0, Number(r.spotAllocationPct ?? 50));
+  const totalPct = bidAskPct + spotPct || 100;
+  const bidAskY = new BN(Math.floor(finalAmountY * (bidAskPct / totalPct) * 1e9));
+  const spotY = new BN(Math.floor(finalAmountY * (spotPct / totalPct) * 1e9));
+  const bidAskX = new BN(Math.floor(finalAmountX * (bidAskPct / totalPct) * Math.pow(10, decimals)));
+  const spotX = new BN(Math.floor(finalAmountX * (spotPct / totalPct) * Math.pow(10, decimals)));
+  const txHashes = [];
+
+  const createTxs = await pool.createExtendedEmptyPosition(minBinId, maxBinId, newPosition.publicKey, wallet.publicKey);
+  for (const [index, tx] of (Array.isArray(createTxs) ? createTxs : [createTxs]).entries()) {
+    txHashes.push(await sendAndConfirmTransaction(getConnection(), tx, index === 0 ? [wallet, newPosition] : [wallet]));
+  }
+
+  const addLeg = async (label, totalXAmount, totalYAmount, strategyType) => {
+    const addTxs = await pool.addLiquidityByStrategyChunkable({
+      positionPubKey: newPosition.publicKey,
+      user: wallet.publicKey,
+      totalXAmount,
+      totalYAmount,
+      strategy: { minBinId, maxBinId, strategyType },
+      slippage: 1000,
+    });
+    for (const tx of (Array.isArray(addTxs) ? addTxs : [addTxs])) {
+      const hash = await sendAndConfirmTransaction(getConnection(), tx, [wallet]);
+      txHashes.push(hash);
+      log("rebound", `${label} add liquidity tx: ${hash}`);
+    }
+  };
+
+  await addLeg("BidAsk", bidAskX, bidAskY, StrategyType.BidAsk);
+  await addLeg("Spot", spotX, spotY, StrategyType.Spot);
+
+  trackPosition({
+    position: newPosition.publicKey.toString(),
+    pool: pool_address,
+    pool_name,
+    base_mint: base_mint || tokenXMint,
+    strategy: "rebound_composite",
+    bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, bins_below: 0, bins_above: totalBins },
+    bin_step: actualBinStep,
+    volatility: volatility == null ? null : Number(volatility),
+    fee_tvl_ratio,
+    organic_score,
+    amount_sol: finalAmountY,
+    amount_x: finalAmountX,
+    active_bin: activeBin.binId,
+    initial_value_usd,
+    entry_mcap,
+    entry_tvl,
+    entry_volume,
+    entry_holders,
+    special_mode: "rebound",
+    rebound_group_id: groupId,
+    rebound_plan: reboundPlan,
+  });
+
+  appendDecision({
+    type: "deploy",
+    actor: "SCREENER",
+    pool: pool_address,
+    pool_name,
+    position: newPosition.publicKey.toString(),
+    summary: `Live rebound composite deployed ${finalAmountY} SOL + ${finalAmountX} X`,
+    reason: rebound_signal?.reason || "Rebound Mode trigger",
+    metrics: { special_mode: "rebound", rebound_group_id: groupId, min_bin: minBinId, max_bin: maxBinId },
+  });
+
+  _positionsCacheAt = 0;
+  return {
+    success: true,
+    position: newPosition.publicKey.toString(),
+    pool: pool_address,
+    pool_name,
+    special_mode: "rebound",
+    rebound_group_id: groupId,
+    strategy: "rebound_composite",
+    txs: txHashes,
+    bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId },
+    price_range: { min: minPrice, max: maxPriceValue },
+    range_coverage: { downside_pct: 0, upside_pct: upsideCoveragePct, width_pct: totalWidthPct, active_price: activePrice },
+    risk: reboundPlan,
+  };
+}
+
+// ─── Dual-Sided Deploy ──────────────────────────────────────────
+// Deploys TWO positions per pool:
+//   Leg 1: bid_ask (SOL only, downside — earns on dips)
+//   Leg 2: spot (SOL + token X via pre-swap — earns both directions)
+// Each position is a separate on-chain/paper position, grouped by dual_group_id.
+export async function deployDualSided({
+  pool_address,
+  amount_sol,
+  amount_y,
+  // pass-through metadata for both legs
+  pool_name,
+  bin_step,
+  base_fee,
+  volatility,
+  fee_tvl_ratio,
+  organic_score,
+  initial_value_usd,
+  entry_mcap,
+  entry_tvl,
+  entry_volume,
+  entry_holders,
+  // bins for bid_ask leg (downside)
+  bins_below,
+}) {
+  const ds = config.dualSided || {};
+
+  const totalSol = Number(amount_y ?? amount_sol ?? 0);
+  if (!Number.isFinite(totalSol) || totalSol <= 0) {
+    return { success: false, blocked: true, error: "Invalid dual-sided amount: provide a positive amount_sol." };
+  }
+
+  const bidAskWeight = Math.max(50, Math.min(70, Number(ds.bidAskPct ?? 60)));
+  const spotWeight = Math.max(30, Math.min(50, Number(ds.spotPct ?? 40)));
+  const bidAskPct = bidAskWeight / (bidAskWeight + spotWeight);
+  const spotPct = spotWeight / (bidAskWeight + spotWeight);
+  const bidAskSol = Math.round(totalSol * bidAskPct * 100) / 100;
+  const spotSolTotal = Math.round((totalSol - bidAskSol) * 100) / 100;
+
+  if (bidAskSol <= 0 || spotSolTotal <= 0) {
+    return { success: false, blocked: true, error: `Dual-sided split too small: bid_ask=${bidAskSol} spot=${spotSolTotal} SOL.` };
+  }
+
+  // Spot leg pre-swap: swap a portion of spot SOL → token X so bins_above are actually filled
+  const swapRatio = ds.spotSwapRatio ?? 0.5;
+  const swapSol = Math.round(spotSolTotal * swapRatio * 1e6) / 1e6;
+  const spotRemainSol = Math.round((spotSolTotal - swapSol) * 1e6) / 1e6;
+
+  const groupId = `dual_${Date.now()}_${pool_address.slice(0, 8)}`;
+  const sharedMeta = {
+    pool_address, pool_name, bin_step, base_fee, volatility,
+    fee_tvl_ratio, organic_score,
+    entry_mcap, entry_tvl, entry_volume, entry_holders,
+  };
+
+  // ── Resolve pool info for price data ──
+  const { getPriceOfBinByBinId } = await getDLMM();
+  const pool = await getPool(pool_address);
+  const baseMint = pool.lbPair.tokenXMint.toString();
+  const activeBin = await pool.getActiveBin();
+  const actualBinStep = pool.lbPair.binStep;
+  const activePrice = Number(getPriceOfBinByBinId(activeBin.binId, actualBinStep).toString());
+
+  log("deploy", `🔀 Dual-sided deploy: ${totalSol} SOL → bid_ask ${bidAskSol} + spot ${spotSolTotal} (swap ${swapSol} SOL→${baseMint.slice(0, 8)}) | group=${groupId}`);
+
+  // ── Pre-swap: SOL → token X for spot leg ──
+  let tokenXAmount = 0;
+  let preSwapInfo = null;
+
+  if (process.env.DRY_RUN === "true" && isPaperTradingEnabled()) {
+    // Paper: simulate swap using pool's active price + slippage
+    const slippagePct = ds.paperSlippagePct ?? 1.0;
+    // activePrice = token_X_per_token_Y (how much base token per 1 SOL-unit)
+    // tokenX received = swapSol / activePrice (adjusted for slippage)
+    const effectiveRate = activePrice * (1 + slippagePct / 100); // worse rate
+    tokenXAmount = effectiveRate > 0 ? swapSol / effectiveRate : 0;
+    preSwapInfo = {
+      paper: true, sol_spent: swapSol, tokens_received: tokenXAmount,
+      swap_rate: effectiveRate, slippage_pct: slippagePct,
+    };
+    log("deploy", `📝 Paper pre-swap: ${swapSol} SOL → ${tokenXAmount.toFixed(6)} token X (rate=${effectiveRate.toFixed(8)}, slip=${slippagePct}%)`);
+  } else {
+    // Live: actual Jupiter swap
+    const swapRes = await swapToken({ input_mint: config.tokens.SOL, output_mint: baseMint, amount: swapSol });
+    if (!swapRes?.success) {
+      log("deploy", `❌ Dual-sided pre-swap failed: ${swapRes?.error || "unknown"}`);
+      return { success: false, error: `Pre-swap SOL→token failed: ${swapRes?.error || "unknown"}`, group_id: groupId };
+    }
+    tokenXAmount = Number(swapRes.amount_out);
+    preSwapInfo = {
+      paper: false, sol_spent: swapSol, tokens_received: tokenXAmount,
+      tx: swapRes.tx,
+    };
+    log("deploy", `✅ Pre-swap: ${swapSol} SOL → ${tokenXAmount} token X (tx=${swapRes.tx})`);
+  }
+
+  if (tokenXAmount <= 0) {
+    log("deploy", `❌ Pre-swap returned 0 tokens — aborting dual-sided`);
+    return { success: false, error: "Pre-swap returned 0 tokens", group_id: groupId };
+  }
+
+  // ── Leg 1: Bid-Ask (SOL only, downside) ──
+  const bidAskResult = await deployPosition({
+    ...sharedMeta,
+    amount_y: bidAskSol,
+    amount_x: 0,
+    strategy: "bid_ask",
+    bins_below: bins_below ?? config.strategy.defaultBinsBelow,
+    bins_above: 0,
+    initial_value_usd: initial_value_usd ? initial_value_usd * bidAskPct : undefined,
+    _dual_group_id: groupId,
+    _dual_leg: "bid_ask",
+  });
+
+  if (!bidAskResult?.success) {
+    log("deploy", `❌ Dual bid_ask leg failed: ${bidAskResult?.error || "unknown"}`);
+    return { success: false, error: `Bid-ask leg failed: ${bidAskResult?.error || "unknown"}`, group_id: groupId };
+  }
+  log("deploy", `✅ Dual bid_ask leg: ${bidAskResult.position}`);
+
+  // ── Leg 2: Spot (SOL + token X, symmetric around active bin) ──
+  const spotBinsBelow = ds.spotBinsBelow ?? 20;
+  const spotBinsAbove = ds.spotBinsAbove ?? 20;
+
+  const spotResult = await deployPosition({
+    ...sharedMeta,
+    amount_y: spotRemainSol,
+    amount_x: tokenXAmount,
+    strategy: "spot",
+    bins_below: spotBinsBelow,
+    bins_above: spotBinsAbove,
+    initial_value_usd: initial_value_usd ? initial_value_usd * spotPct : undefined,
+    _dual_group_id: groupId,
+    _dual_leg: "spot",
+    _pre_swap_info: preSwapInfo,
+  });
+
+  if (!spotResult?.success) {
+    log("deploy", `⚠️ Dual spot leg failed: ${spotResult?.error || "unknown"} — bid_ask leg is live, pre-swapped tokens may need manual recovery`);
+    return {
+      success: true, partial: true, group_id: groupId,
+      bid_ask: bidAskResult,
+      spot: { success: false, error: spotResult?.error || "unknown" },
+      pre_swap: preSwapInfo,
+      message: "Dual-sided partial: bid_ask live, spot failed. Pre-swapped tokens may need manual swap back.",
+    };
+  }
+  log("deploy", `✅ Dual spot leg: ${spotResult.position}`);
+
+  return {
+    success: true,
+    group_id: groupId,
+    bid_ask: bidAskResult,
+    spot: spotResult,
+    pre_swap: preSwapInfo,
+    total_sol: totalSol,
+    split: {
+      bid_ask_sol: bidAskSol,
+      spot_sol_y: spotRemainSol,
+      spot_token_x: tokenXAmount,
+      swap_sol: swapSol,
+      bid_ask_pct: Number((bidAskPct * 100).toFixed(2)),
+      spot_pct: Number((spotPct * 100).toFixed(2)),
+    },
+    message: `Dual-sided: ${bidAskSol} bid_ask + ${spotRemainSol} SOL/${tokenXAmount.toFixed(4)} tokenX spot | ${pool_name || pool_address.slice(0, 8)}`,
+  };
+}
+
 export async function deployPosition({
   pool_address,
   amount_sol, // legacy: will be used as amount_y if amount_y is not provided
@@ -472,6 +1160,10 @@ export async function deployPosition({
   entry_tvl,
   entry_volume,
   entry_holders,
+  // dual-sided internal params (set by deployDualSided, not by LLM)
+  _dual_group_id = null,
+  _dual_leg = null,
+  _pre_swap_info = null,
 }) {
   pool_address = normalizeMint(pool_address);
   const activeStrategy = strategy || config.strategy.strategy;
@@ -539,22 +1231,29 @@ export async function deployPosition({
       : 0;
   const finalAmountY = Number(amount_y ?? amount_sol ?? fallbackAmountY);
   const finalAmountX = Number(amount_x ?? 0);
+  const isDualLeg = _dual_group_id != null;
+  const isDualSpotLeg = isDualLeg && _dual_leg === "spot";
   if (!Number.isFinite(finalAmountY) || !Number.isFinite(finalAmountX) || finalAmountY < 0 || finalAmountX < 0) {
     throw new Error("Invalid deploy amount: amount_x and amount_y must be valid non-negative numbers.");
   }
-  if (finalAmountX > 0) {
+  if (finalAmountX > 0 && !isDualSpotLeg) {
     throw new Error("Unsupported deploy amount: this agent only supports single-side SOL deploys. Use amount_y/amount_sol and keep amount_x=0.");
+  }
+  if (finalAmountX > 0 && activeStrategy !== "spot") {
+    throw new Error("Dual-sided token-X liquidity is only supported for the internal spot leg.");
   }
   if (finalAmountY <= 0) {
     throw new Error("Invalid deploy amount: provide a positive amount_y/amount_sol.");
   }
   const isSingleSidedSol = finalAmountX <= 0 && finalAmountY > 0;
-  if (isSingleSidedSol && (Number(bins_above ?? 0) > 0 || Number(upside_pct ?? 0) > 0)) {
+  const positionCostSol = finalAmountY + (isDualSpotLeg ? Number(_pre_swap_info?.sol_spent ?? 0) : 0);
+  // Allow bins_above for dual-sided spot legs — SDK distributes SOL across full range in Spot mode
+  if (isSingleSidedSol && !isDualLeg && (Number(bins_above ?? 0) > 0 || Number(upside_pct ?? 0) > 0)) {
     throw new Error(
       "Single-side SOL deploy cannot use bins_above or upside_pct. Use amount_y with bins_below only; the upper bin is the SDK active bin.",
     );
   }
-  if (isSingleSidedSol) {
+  if (isSingleSidedSol && !isDualLeg) {
     activeBinsAbove = 0;
   }
   activeBinsBelow = Number(activeBinsBelow);
@@ -569,14 +1268,139 @@ export async function deployPosition({
     throw new Error("Invalid bin range: bins_below and bins_above must be whole-bin integers.");
   }
   const minBinsBelow = Math.max(MIN_SAFE_BINS_BELOW, Number(config.strategy.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
-  const totalBins = activeBinsBelow + activeBinsAbove;
+  let totalBins = activeBinsBelow + activeBinsAbove;
+  if (isDualSpotLeg && totalBins < minBinsBelow) {
+    const deficit = minBinsBelow - totalBins;
+    const addBelow = Math.ceil(deficit / 2);
+    const addAbove = deficit - addBelow;
+    activeBinsBelow += addBelow;
+    activeBinsAbove += addAbove;
+    totalBins = activeBinsBelow + activeBinsAbove;
+    log("deploy", `Dual spot range widened to ${totalBins} bins (${activeBinsBelow} below / ${activeBinsAbove} above) to satisfy min ${minBinsBelow}`);
+  }
   if (totalBins < minBinsBelow) {
     throw new Error(
       `Invalid deploy range: total bins ${totalBins} is below minimum ${minBinsBelow}. Refusing 1-bin/tiny-range deploy.`,
     );
   }
 
+  const isWideRange = totalBins > 69;
+  const minBinId = activeBin.binId - activeBinsBelow;
+  // For dual-sided spot legs, extend above active bin even with SOL-only deploy
+  const maxBinId = (isSingleSidedSol && !isDualLeg) ? activeBin.binId : activeBin.binId + activeBinsAbove;
+
+  if (minBinId > maxBinId) {
+    throw new Error(`Invalid bin range: ${minBinId} -> ${maxBinId}`);
+  }
+  if (isSingleSidedSol && !isDualLeg && maxBinId !== activeBin.binId) {
+    throw new Error(
+      `Single-side SOL deploy must end at the SDK active bin. Expected ${activeBin.binId}, got ${maxBinId}.`,
+    );
+  }
+
+  const minPrice = Number(getPriceOfBinByBinId(minBinId, actualBinStep).toString());
+  const maxPrice = Number(getPriceOfBinByBinId(maxBinId, actualBinStep).toString());
+  const downsideCoveragePct = activePrice > 0 ? ((activePrice - minPrice) / activePrice) * 100 : null;
+  const upsideCoveragePct = activePrice > 0 ? ((maxPrice - activePrice) / activePrice) * 100 : null;
+  const totalWidthPct = minPrice > 0 ? ((maxPrice - minPrice) / minPrice) * 100 : null;
+
+  // Read base fee directly from pool - baseFactor * binStep / 10^6 gives fee in %
+  const baseFactor = pool.lbPair.parameters?.baseFactor ?? 0;
+  const actualBaseFee = base_fee ?? (baseFactor > 0 ? parseFloat((baseFactor * actualBinStep / 1e6 * 100).toFixed(4)) : null);
+
   if (process.env.DRY_RUN === "true") {
+    if (isPaperTradingEnabled()) {
+      const paperPosition = makePaperPositionAddress(pool_address);
+      const signalSnapshot = config.darwin?.enabled
+        ? getAndClearStagedSignals(pool_address, baseMint)
+        : null;
+      const paperInitialUsd = await resolvePaperInitialUsd(initial_value_usd, positionCostSol, "deploy position");
+      const paperWallet = debitPaperWallet({
+        position: paperPosition,
+        pool_name,
+        amount_sol: positionCostSol,
+        initial_value_usd: paperInitialUsd,
+        initialBalanceSol: config.paper?.initialBalanceSol ?? 1,
+      });
+
+      trackPosition({
+        position: paperPosition,
+        pool: pool_address,
+        pool_name,
+        base_mint: baseMint,
+        strategy: activeStrategy,
+        bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId, bins_below: activeBinsBelow, bins_above: activeBinsAbove },
+        bin_step: actualBinStep,
+        volatility: normalizedVolatility,
+        fee_tvl_ratio,
+        organic_score,
+        amount_sol: positionCostSol,
+        amount_x: finalAmountX,
+        active_bin: activeBin.binId,
+        initial_value_usd: paperInitialUsd,
+        signal_snapshot: signalSnapshot,
+        entry_mcap,
+        entry_tvl,
+        entry_volume,
+        entry_holders,
+        dual_group_id: _dual_group_id,
+        dual_leg: _dual_leg,
+        paper: true,
+        paper_entry_price: activePrice,
+        paper_current_price: activePrice,
+        paper_entry_active_bin: activeBin.binId,
+      });
+
+      appendDecision({
+        type: "deploy",
+        actor: "SCREENER",
+        pool: pool_address,
+        pool_name,
+        position: paperPosition,
+        summary: `Paper opened ${positionCostSol} SOL with ${activeStrategy}`,
+        reason: `DRY_RUN paper range ${minBinId}->${maxBinId} around active bin ${activeBin.binId}`,
+        risks: ["paper trade; no transaction, slippage, rent, or failed-tx risk modeled"],
+        metrics: {
+          paper: true,
+          amount_sol: positionCostSol,
+          amount_y: finalAmountY,
+          amount_x: finalAmountX,
+          strategy: activeStrategy,
+          active_bin: activeBin.binId,
+          min_bin: minBinId,
+          max_bin: maxBinId,
+          entry_price: activePrice,
+          paper_wallet_balance_sol: paperWallet.balance_sol,
+        },
+      });
+
+      _positionsCacheAt = 0;
+      return {
+        success: true,
+        dry_run: true,
+        paper: true,
+        position: paperPosition,
+        pool: pool_address,
+        pool_name,
+        bin_range: { min: minBinId, max: maxBinId, active: activeBin.binId },
+        price_range: { min: minPrice, max: maxPrice },
+        range_coverage: {
+          downside_pct: downsideCoveragePct,
+          upside_pct: upsideCoveragePct,
+          width_pct: totalWidthPct,
+          active_price: activePrice,
+        },
+        bin_step: actualBinStep,
+        base_fee: actualBaseFee,
+        strategy: activeStrategy,
+        wide_range: isWideRange,
+        amount_x: finalAmountX,
+        amount_y: finalAmountY,
+        paper_wallet: paperWallet,
+        message: "DRY RUN PAPER - virtual position opened in state.json",
+      };
+    }
+
     return {
       dry_run: true,
       would_deploy: {
@@ -588,36 +1412,14 @@ export async function deployPosition({
         upside_pct: upside_pct ?? null,
         amount_x: finalAmountX,
         amount_y: finalAmountY,
-        wide_range: totalBins > 69,
+        wide_range: isWideRange,
       },
       message: "DRY RUN — no transaction sent",
     };
   }
 
-  const isWideRange = totalBins > 69;
-  const minBinId = activeBin.binId - activeBinsBelow;
-  const maxBinId = isSingleSidedSol ? activeBin.binId : activeBin.binId + activeBinsAbove;
-
-  if (minBinId > maxBinId) {
-    throw new Error(`Invalid bin range: ${minBinId} -> ${maxBinId}`);
-  }
-  if (isSingleSidedSol && maxBinId !== activeBin.binId) {
-    throw new Error(
-      `Single-side SOL deploy must end at the SDK active bin. Expected ${activeBin.binId}, got ${maxBinId}.`,
-    );
-  }
-
   await assertRangeDoesNotRequireBinArrayInitialization(pool, minBinId, maxBinId);
 
-  const minPrice = Number(getPriceOfBinByBinId(minBinId, actualBinStep).toString());
-  const maxPrice = Number(getPriceOfBinByBinId(maxBinId, actualBinStep).toString());
-  const downsideCoveragePct = activePrice > 0 ? ((activePrice - minPrice) / activePrice) * 100 : null;
-  const upsideCoveragePct = activePrice > 0 ? ((maxPrice - activePrice) / activePrice) * 100 : null;
-  const totalWidthPct = minPrice > 0 ? ((maxPrice - minPrice) / minPrice) * 100 : null;
-
-  // Read base fee directly from pool — baseFactor * binStep / 10^6 gives fee in %
-  const baseFactor = pool.lbPair.parameters?.baseFactor ?? 0;
-  const actualBaseFee = base_fee ?? (baseFactor > 0 ? parseFloat((baseFactor * actualBinStep / 1e6 * 100).toFixed(4)) : null);
 
   const totalYLamports = new BN(Math.floor(finalAmountY * 1e9));
   // Token X amount uses mint decimals when available, falling back to 9.
@@ -703,7 +1505,7 @@ export async function deployPosition({
           volatility: normalizedVolatility,
           fee_tvl_ratio,
           organic_score,
-          amount_sol: finalAmountY,
+          amount_sol: positionCostSol,
           amount_x: finalAmountX,
           active_bin: activeBin.binId,
           initial_value_usd,
@@ -712,6 +1514,8 @@ export async function deployPosition({
           entry_tvl,
           entry_volume,
           entry_holders,
+          dual_group_id: _dual_group_id,
+          dual_leg: _dual_leg,
         });
       }
 
@@ -721,14 +1525,16 @@ export async function deployPosition({
         pool: pool_address,
         pool_name,
         position: positionAddress,
-        summary: `Relay deployed ${finalAmountY} SOL with ${activeStrategy}`,
+        summary: `Relay deployed ${positionCostSol} SOL with ${activeStrategy}`,
         reason: `Chosen range ${minBinId}→${maxBinId} around active bin ${activeBin.binId}`,
         risks: [
           normalizedVolatility != null ? `volatility ${normalizedVolatility}` : null,
           fee_tvl_ratio != null ? `fee/TVL ${fee_tvl_ratio}%` : null,
         ].filter(Boolean),
         metrics: {
-          amount_sol: finalAmountY,
+          amount_sol: positionCostSol,
+          amount_y: finalAmountY,
+          amount_x: finalAmountX,
           strategy: activeStrategy,
           active_bin: activeBin.binId,
           min_bin: minBinId,
@@ -845,7 +1651,7 @@ export async function deployPosition({
       volatility: normalizedVolatility,
       fee_tvl_ratio,
       organic_score,
-      amount_sol: finalAmountY,
+      amount_sol: positionCostSol,
       amount_x: finalAmountX,
       active_bin: activeBin.binId,
       initial_value_usd,
@@ -854,6 +1660,8 @@ export async function deployPosition({
       entry_tvl,
       entry_volume,
       entry_holders,
+      dual_group_id: _dual_group_id,
+      dual_leg: _dual_leg,
     });
 
     appendDecision({
@@ -862,14 +1670,16 @@ export async function deployPosition({
       pool: pool_address,
       pool_name,
       position: newPosition.publicKey.toString(),
-      summary: `Deployed ${finalAmountY} SOL with ${activeStrategy}`,
+      summary: `Deployed ${positionCostSol} SOL with ${activeStrategy}`,
       reason: `Chosen range ${minBinId}→${maxBinId} around active bin ${activeBin.binId}`,
       risks: [
         normalizedVolatility != null ? `volatility ${normalizedVolatility}` : null,
         fee_tvl_ratio != null ? `fee/TVL ${fee_tvl_ratio}%` : null,
       ].filter(Boolean),
       metrics: {
-        amount_sol: finalAmountY,
+        amount_sol: positionCostSol,
+        amount_y: finalAmountY,
+        amount_x: finalAmountX,
         strategy: activeStrategy,
         active_bin: activeBin.binId,
         min_bin: minBinId,
@@ -1166,12 +1976,13 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
       try {
         if (!silent) log("positions", `Computing PnL from RPC (${config.pnl.rpcUrl})...`);
         const rpcResult = await computePositions(walletAddress);
+        const result = await appendPaperPositions(rpcResult, useLocalWallet);
         if (useLocalWallet) {
           syncOpenPositions(rpcResult.positions.map((p) => p.position));
-          _positionsCache = rpcResult;
+          _positionsCache = result;
           _positionsCacheAt = Date.now();
         }
-        return rpcResult;
+        return result;
       } catch (error) {
         log("positions_warn", `RPC PnL path failed; falling back to Meteora portfolio API: ${error.message}`);
       }
@@ -1324,12 +2135,12 @@ export async function getMyPositions({ force = false, silent = false, wallet_add
       }
     }
 
-    const result = {
+    const result = await appendPaperPositions({
       wallet: walletAddress,
       total_positions: positions.length,
       positions,
       source: "meteora",
-    };
+    }, useLocalWallet);
     if (useLocalWallet) {
       syncOpenPositions(positions.map(p => p.position));
       _positionsCache = result;
@@ -1757,11 +2568,13 @@ export async function claimFees({ position_address }) {
 // ─── Close Position ────────────────────────────────────────────
 export async function closePosition({ position_address, reason }) {
   position_address = normalizeMint(position_address);
+  const tracked = getTrackedPosition(position_address);
+  if (tracked?.paper) {
+    return closePaperPosition(tracked, reason || "paper close");
+  }
   if (process.env.DRY_RUN === "true") {
     return { dry_run: true, would_close: position_address, message: "DRY RUN — no transaction sent" };
   }
-
-  const tracked = getTrackedPosition(position_address);
 
   try {
     log("close", `Closing position: ${position_address}`);

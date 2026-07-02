@@ -7,9 +7,13 @@
  */
 
 import fs from "fs";
+import OpenAI from "openai";
+import { jsonrepair } from "jsonrepair";
 import { log } from "./logger.js";
+import { auditPositionClose } from "./audit-log.js";
 import { getSharedLessonsForPrompt, pushHiveLesson, pushHivePerformanceEvent } from "./hivemind.js";
 import { repoPath } from "./repo-root.js";
+import { isEnabled as telegramEnabled, sendMarkdown } from "./telegram.js";
 
 const USER_CONFIG_PATH = repoPath("user-config.json");
 
@@ -143,6 +147,12 @@ export async function recordPerformance(perf) {
     recorded_at: new Date().toISOString(),
   };
 
+  try {
+    auditPositionClose(entry);
+  } catch (error) {
+    log("audit_warn", `Position close audit failed for ${perf.pool_name || perf.pool}: ${error.message}`);
+  }
+
   data.performance.push(entry);
 
   // Derive and store a lesson
@@ -184,13 +194,18 @@ export async function recordPerformance(perf) {
     });
   }
 
-  // Evolve thresholds every 5 closed positions
+  // Evolve thresholds every few closed positions.
   if (data.performance.length % MIN_EVOLVE_POSITIONS === 0) {
     const { config, reloadScreeningThresholds } = await import("./config.js");
-    const result = evolveThresholds(data.performance, config);
+    const result = await adaptiveTuneThresholds(data.performance, config);
     if (result?.changes && Object.keys(result.changes).length > 0) {
-      reloadScreeningThresholds();
-      log("evolve", `Auto-evolved thresholds: ${JSON.stringify(result.changes)}`);
+      if (result.applied) {
+        reloadScreeningThresholds();
+        log("evolve", `Auto-tune applied thresholds: ${JSON.stringify(result.changes)}`);
+      } else {
+        log("evolve", `Auto-tune suggested thresholds: ${JSON.stringify(result.changes)}`);
+      }
+      void notifyAutoTuneToTelegram(result, config, data.performance);
     }
 
     // Darwinian signal weight recalculation
@@ -321,6 +336,514 @@ function derivLesson(perf) {
 }
 
 // ─── Adaptive Threshold Evolution ──────────────────────────────
+
+const AUTOTUNE_LIMITS = {
+  minFeeActiveTvlRatio: { min: 0.01, max: 5 },
+  minVolume: { min: 200, max: 100_000 },
+  minOrganic: { min: 35, max: 85 },
+  minQuoteOrganic: { min: 35, max: 85 },
+  minHolders: { min: 100, max: 2_000 },
+  maxTop10Pct: { min: 35, max: 70 },
+  maxBotHoldersPct: { min: 20, max: 45 },
+  defaultBinsBelow: { min: 35, max: 90 },
+  maxBinsBelow: { min: 35, max: 100 },
+  outOfRangeWaitMinutes: { min: 10, max: 60 },
+};
+
+const AUTOTUNE_APPLY_MAP = {
+  minFeeActiveTvlRatio: ["screening", "minFeeActiveTvlRatio"],
+  minVolume: ["screening", "minVolume"],
+  minOrganic: ["screening", "minOrganic"],
+  minQuoteOrganic: ["screening", "minQuoteOrganic"],
+  minHolders: ["screening", "minHolders"],
+  maxTop10Pct: ["screening", "maxTop10Pct"],
+  maxBotHoldersPct: ["screening", "maxBotHoldersPct"],
+  defaultBinsBelow: ["strategy", "defaultBinsBelow"],
+  maxBinsBelow: ["strategy", "maxBinsBelow"],
+  outOfRangeWaitMinutes: ["management", "outOfRangeWaitMinutes"],
+};
+
+function isOorCloseReason(reason) {
+  const text = String(reason || "").toLowerCase();
+  return text.includes("out of range") || text.includes("oor") || text.includes("pumped far above range");
+}
+
+function isLowYieldCloseReason(reason) {
+  const text = String(reason || "").toLowerCase();
+  return text.includes("low yield") || text.includes("fee") || text.includes("yield");
+}
+
+function isDumpCloseReason(reason) {
+  const text = String(reason || "").toLowerCase();
+  return text.includes("stop loss") || text.includes("dump") || text.includes("rug") || text.includes("price drop");
+}
+
+function feeYieldPct(perf) {
+  const initial = Number(perf.initial_value_usd ?? 0);
+  if (!Number.isFinite(initial) || initial <= 0) return 0;
+  return ((Number(perf.fees_earned_usd ?? 0) || 0) / initial) * 100;
+}
+
+function persistAutoTuneChanges(changes, positionsAtEvolution) {
+  let userConfig = {};
+  if (fs.existsSync(USER_CONFIG_PATH)) {
+    try { userConfig = JSON.parse(fs.readFileSync(USER_CONFIG_PATH, "utf8")); } catch { /* ignore */ }
+  }
+  Object.assign(userConfig, changes);
+  userConfig._lastAutoTune = new Date().toISOString();
+  userConfig._positionsAtAutoTune = positionsAtEvolution;
+  fs.writeFileSync(USER_CONFIG_PATH, JSON.stringify(userConfig, null, 2));
+}
+
+function applyAutoTuneChanges(config, changes) {
+  for (const [key, value] of Object.entries(changes)) {
+    const target = AUTOTUNE_APPLY_MAP[key];
+    if (!target) continue;
+    const [section, field] = target;
+    if (!config[section]) continue;
+    config[section][field] = value;
+  }
+  if (changes.defaultBinsBelow != null || changes.maxBinsBelow != null) {
+    config.strategy.maxBinsBelow = Math.max(config.strategy.minBinsBelow, config.strategy.maxBinsBelow);
+    config.strategy.defaultBinsBelow = Math.max(
+      config.strategy.minBinsBelow,
+      Math.min(config.strategy.maxBinsBelow, config.strategy.defaultBinsBelow),
+    );
+  }
+}
+
+function pushTuneProposal(changes, rationale, key, current, target, reason, options = {}) {
+  if (!isFiniteNum(current) || !isFiniteNum(target)) return;
+  const limits = AUTOTUNE_LIMITS[key] || {};
+  const maxChangePct = options.maxChangePct ?? MAX_CHANGE_PER_STEP;
+  const bounded = clamp(nudge(current, target, maxChangePct), limits.min ?? -Infinity, limits.max ?? Infinity);
+  const next = options.integer ? Math.round(bounded) : Number(bounded.toFixed(options.decimals ?? 2));
+  if (next === current) return;
+  changes[key] = next;
+  rationale[key] = `${reason} (${current} -> ${next})`;
+}
+
+const AUTOTUNE_INTEGER_KEYS = new Set([
+  "minVolume",
+  "minOrganic",
+  "minQuoteOrganic",
+  "minHolders",
+  "maxTop10Pct",
+  "maxBotHoldersPct",
+  "defaultBinsBelow",
+  "maxBinsBelow",
+  "outOfRangeWaitMinutes",
+]);
+
+function getTuneCurrentValue(config, key) {
+  const target = AUTOTUNE_APPLY_MAP[key];
+  if (!target) return null;
+  const [section, field] = target;
+  const value = config?.[section]?.[field];
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseJsonObjectFromText(text) {
+  if (!text) return null;
+  const raw = String(text).replace(/```(?:json)?/gi, "").replace(/```/g, "").trim();
+  const first = raw.indexOf("{");
+  const last = raw.lastIndexOf("}");
+  if (first < 0 || last <= first) return null;
+  try {
+    return JSON.parse(jsonrepair(raw.slice(first, last + 1)));
+  } catch {
+    return null;
+  }
+}
+
+function sanitizePerfForLearningAi(perfData) {
+  return perfData.slice(-12).map((p) => ({
+    pool_name: p.pool_name || null,
+    pnl_pct: p.pnl_pct ?? null,
+    close_reason: p.close_reason || null,
+    range_efficiency: p.range_efficiency ?? null,
+    fee_yield_pct: Number(feeYieldPct(p).toFixed(2)),
+    fee_tvl_ratio: p.fee_tvl_ratio ?? null,
+    organic_score: p.organic_score ?? null,
+    volatility: p.volatility ?? null,
+    bin_step: p.bin_step ?? null,
+    entry_tvl: p.entry_tvl ?? null,
+    entry_volume: p.entry_volume ?? null,
+    entry_mcap: p.entry_mcap ?? null,
+    minutes_held: p.minutes_held ?? null,
+  }));
+}
+
+async function buildLearningAiTuneProposal(perfData, config, localChanges, localRationale) {
+  const provider = config.learningAi;
+  if (!provider?.enabled || !provider.baseUrl || !provider.apiKey || !provider.model) return null;
+
+  const currentConfig = Object.fromEntries(
+    Object.keys(AUTOTUNE_LIMITS).map((key) => [key, getTuneCurrentValue(config, key)])
+  );
+  const allowedKeys = Object.keys(AUTOTUNE_LIMITS);
+
+  const client = new OpenAI({
+    baseURL: provider.baseUrl,
+    apiKey: provider.apiKey,
+    timeout: 60_000,
+  });
+
+  const response = await client.chat.completions.create({
+    model: provider.model,
+    temperature: 0.1,
+    max_tokens: 1800,
+    messages: [
+      {
+        role: "user",
+        content: [
+          "Kamu adalah AI Learning Meridian untuk auto-tune bot Meteora DLMM.",
+          "Tugasmu: analisis closed-position performance dan usulkan perubahan config kecil untuk mode dry-run.",
+          "JANGAN menjamin profit. JANGAN mengubah key selain allowlist.",
+          "Balas JSON murni saja, tanpa markdown dan tanpa penjelasan di luar JSON.",
+          "Schema wajib, pakai nama key asli dari allowlist:",
+          '{"changes":{"minVolume":575},"rationale":{"minVolume":"Volume terlalu rendah pada posisi loss terakhir."}}',
+          "",
+          "Aturan guardrail yang harus kamu hormati:",
+          "- Usulkan hanya key allowlist.",
+          "- Perubahan harus konservatif dan berbasis pola data, bukan satu trade saja.",
+          "- Jika tidak yakin, balas changes kosong.",
+          "- Untuk OOR berulang: boleh usulkan defaultBinsBelow, maxBinsBelow, outOfRangeWaitMinutes.",
+          "- Untuk low yield: boleh usulkan minFeeActiveTvlRatio, minVolume.",
+          "- Untuk dump/SL: boleh usulkan minOrganic, minQuoteOrganic, minHolders, maxTop10Pct, maxBotHoldersPct.",
+          "",
+          "ALLOWLIST:",
+          JSON.stringify(allowedKeys),
+          "",
+          "CURRENT_CONFIG:",
+          JSON.stringify(currentConfig),
+          "",
+          "LOCAL_BASELINE_PROPOSAL:",
+          JSON.stringify({ changes: localChanges, rationale: localRationale }),
+          "",
+          "RECENT_PERFORMANCE:",
+          JSON.stringify(sanitizePerfForLearningAi(perfData)),
+        ].join("\n"),
+      },
+    ],
+  });
+
+  const message = response.choices?.[0]?.message || {};
+  const content = String(message.content || message.reasoning_content || "").trim();
+  const parsed = parseJsonObjectFromText(content);
+  if (!parsed || typeof parsed !== "object") return null;
+  return {
+    changes: parsed.changes && typeof parsed.changes === "object" ? parsed.changes : {},
+    rationale: parsed.rationale && typeof parsed.rationale === "object" ? parsed.rationale : {},
+    raw: content,
+  };
+}
+
+function mergeLearningAiTuneProposal(proposal, config, changes, rationale, maxChangePct) {
+  const accepted = {};
+  const confirmed = {};
+  const rejected = {};
+  if (!proposal?.changes || typeof proposal.changes !== "object") {
+    return { accepted, confirmed, rejected };
+  }
+
+  for (const [key, targetRaw] of Object.entries(proposal.changes)) {
+    if (!AUTOTUNE_LIMITS[key]) {
+      rejected[key] = "key not allowed";
+      continue;
+    }
+    const current = getTuneCurrentValue(config, key);
+    const target = Number(targetRaw);
+    if (!Number.isFinite(current) || !Number.isFinite(target)) {
+      rejected[key] = "non numeric value";
+      continue;
+    }
+
+    const before = changes[key];
+    const reason = proposal.rationale?.[key] || "AI learning melihat pola performa yang perlu disesuaikan";
+    pushTuneProposal(changes, rationale, key, current, target, `AI Learning: ${reason}`, {
+      maxChangePct,
+      integer: AUTOTUNE_INTEGER_KEYS.has(key),
+      decimals: key === "minFeeActiveTvlRatio" ? 3 : 2,
+    });
+
+    if (changes[key] !== before) accepted[key] = changes[key];
+    else if (before !== undefined) confirmed[key] = changes[key];
+    else rejected[key] = "no bounded change";
+  }
+
+  return { accepted, confirmed, rejected };
+}
+
+/**
+ * Safer adaptive tuner used by the live close hook. In "suggest" mode it only
+ * records recommendations as lessons; apply modes persist bounded config edits.
+ */
+export async function adaptiveTuneThresholds(perfData, config) {
+  const autoTune = config.autoTune || {};
+  const mode = String(autoTune.mode || "suggest").toLowerCase();
+  if (!autoTune.enabled || mode === "off") return null;
+
+  const minSamples = Math.max(1, Number(autoTune.minSamples ?? MIN_EVOLVE_POSITIONS));
+  if (!perfData || perfData.length < minSamples) return null;
+
+  const maxChangePct = clamp(Number(autoTune.maxChangePct ?? MAX_CHANGE_PER_STEP), 0.02, 0.25);
+  const recent = perfData.slice(-Math.max(minSamples, Math.min(20, perfData.length)));
+  const winners = recent.filter((p) => p.pnl_pct > 0);
+  const losers = recent.filter((p) => p.pnl_pct < 0);
+  if (winners.length < 1 && losers.length < 2) return null;
+
+  const changes = {};
+  const rationale = {};
+  const propose = (key, current, target, reason, options = {}) =>
+    pushTuneProposal(changes, rationale, key, current, target, reason, { ...options, maxChangePct });
+
+  const oorLosses = losers.filter((p) => isOorCloseReason(p.close_reason) || Number(p.range_efficiency ?? 100) < 40);
+  const lowYieldLosses = losers.filter((p) => isLowYieldCloseReason(p.close_reason) || feeYieldPct(p) < 1);
+  const dumpLosses = losers.filter((p) => isDumpCloseReason(p.close_reason) || ((p.pnl_pct ?? 0) <= -5 && !oorLosses.includes(p)));
+
+  if (oorLosses.length >= 2) {
+    const currentDefault = Number(config.strategy.defaultBinsBelow ?? config.strategy.minBinsBelow);
+    const currentMax = Number(config.strategy.maxBinsBelow ?? currentDefault);
+    const currentWait = Number(config.management.outOfRangeWaitMinutes ?? 20);
+    propose("defaultBinsBelow", currentDefault, currentDefault + 5, `${oorLosses.length}/${recent.length} recent closes were OOR or low range-efficiency`, { integer: true });
+    propose("maxBinsBelow", currentMax, Math.max(currentMax + 5, currentDefault + 5), "Widening max bins after repeated OOR losses", { integer: true });
+    propose("outOfRangeWaitMinutes", currentWait, currentWait + 5, "Give volatile pools more time before forced OOR close", { integer: true });
+  }
+
+  if (lowYieldLosses.length >= 2) {
+    propose("minFeeActiveTvlRatio", Number(config.screening.minFeeActiveTvlRatio), Number(config.screening.minFeeActiveTvlRatio) * 1.2, `${lowYieldLosses.length}/${recent.length} recent losses had weak fee yield`, { decimals: 3 });
+    propose("minVolume", Number(config.screening.minVolume), Number(config.screening.minVolume) * 1.2, "Raise activity floor after low-yield losses", { integer: true });
+  }
+
+  if (dumpLosses.length >= 2) {
+    propose("minOrganic", Number(config.screening.minOrganic), Number(config.screening.minOrganic) + 5, `${dumpLosses.length}/${recent.length} recent losses looked like dump or stop-loss events`, { integer: true });
+    propose("minQuoteOrganic", Number(config.screening.minQuoteOrganic), Number(config.screening.minQuoteOrganic) + 5, "Require cleaner quote-side organic score after dump losses", { integer: true });
+    propose("minHolders", Number(config.screening.minHolders), Number(config.screening.minHolders) + 50, "Raise holder floor after dump losses", { integer: true });
+    propose("maxTop10Pct", Number(config.screening.maxTop10Pct), Number(config.screening.maxTop10Pct) - 5, "Reduce whale concentration tolerance after dump losses", { integer: true });
+    propose("maxBotHoldersPct", Number(config.screening.maxBotHoldersPct), Number(config.screening.maxBotHoldersPct) - 3, "Reduce bot-holder tolerance after dump losses", { integer: true });
+  }
+
+  const winnerFees = winners.map((p) => p.fee_tvl_ratio).filter(isFiniteNum);
+  const loserFees = losers.map((p) => p.fee_tvl_ratio).filter(isFiniteNum);
+  if (winnerFees.length >= 2 && loserFees.length >= 2) {
+    const minWinnerFee = Math.min(...winnerFees);
+    const avgLoserFee = avg(loserFees);
+    const current = Number(config.screening.minFeeActiveTvlRatio);
+    if (minWinnerFee > avgLoserFee && minWinnerFee > current * 1.15) {
+      propose("minFeeActiveTvlRatio", current, minWinnerFee * 0.85, "Recent winners had stronger fee/TVL than losers", { decimals: 3 });
+    }
+  }
+
+  const winnerOrganics = winners.map((p) => p.organic_score).filter(isFiniteNum);
+  const loserOrganics = losers.map((p) => p.organic_score).filter(isFiniteNum);
+  if (winnerOrganics.length >= 2 && loserOrganics.length >= 2) {
+    const avgWinnerOrganic = avg(winnerOrganics);
+    const avgLoserOrganic = avg(loserOrganics);
+    if (avgWinnerOrganic - avgLoserOrganic >= 8) {
+      propose("minOrganic", Number(config.screening.minOrganic), Math.min(...winnerOrganics) - 2, `Recent winners had cleaner organic score (${avgWinnerOrganic.toFixed(0)} vs ${avgLoserOrganic.toFixed(0)})`, { integer: true });
+    }
+  }
+
+  let learningAiResult = null;
+  try {
+    const proposal = await buildLearningAiTuneProposal(perfData, config, changes, rationale);
+    if (proposal) {
+      learningAiResult = mergeLearningAiTuneProposal(proposal, config, changes, rationale, maxChangePct);
+      log("learning_ai", `Tune proposal accepted=${JSON.stringify(learningAiResult.accepted)} confirmed=${JSON.stringify(learningAiResult.confirmed)} rejected=${JSON.stringify(learningAiResult.rejected)}`);
+    }
+  } catch (error) {
+    log("learning_ai_warn", `Learning AI tune proposal failed: ${error.message}`);
+  }
+
+  if (Object.keys(changes).length === 0) return { changes: {}, rationale: {}, applied: false, mode };
+
+  const shouldApply = mode === "apply_live" || (mode === "apply_dry_run" && process.env.DRY_RUN === "true");
+  if (shouldApply) {
+    persistAutoTuneChanges(changes, perfData.length);
+    applyAutoTuneChanges(config, changes);
+  }
+
+  if (shouldApply || autoTune.recordSuggestions !== false) {
+    const data = load();
+    data.lessons.push({
+      id: Date.now(),
+      rule: `[AUTO-TUNE ${shouldApply ? "APPLIED" : "SUGGESTED"} @ ${perfData.length} positions] ${Object.entries(changes).map(([k, v]) => `${k}=${v}`).join(", ")} - ${Object.values(rationale).join("; ")}`,
+      tags: ["evolution", "config_change", shouldApply ? "applied" : "suggested"],
+      outcome: "manual",
+      sourceType: "config_change",
+      created_at: new Date().toISOString(),
+    });
+    save(data);
+  }
+
+  return { changes, rationale, applied: shouldApply, mode, learningAi: learningAiResult };
+}
+
+const AUTOTUNE_LABELS = {
+  minFeeActiveTvlRatio: "Minimal Fee/TVL",
+  minVolume: "Minimal Volume",
+  minOrganic: "Minimal Skor Organik",
+  minQuoteOrganic: "Minimal Skor Organik Quote",
+  minHolders: "Minimal Holder",
+  maxTop10Pct: "Maks Top 10 Holder",
+  maxBotHoldersPct: "Maks Holder Bot",
+  defaultBinsBelow: "Default Range Bawah",
+  maxBinsBelow: "Maks Range Bawah",
+  outOfRangeWaitMinutes: "Waktu Tunggu Out-of-Range",
+};
+
+function formatTuneChanges(changes) {
+  return Object.entries(changes)
+    .map(([key, value]) => `- ${AUTOTUNE_LABELS[key] || key}: ${value}`)
+    .join("\n");
+}
+
+function summarizeLearningContext(perfData) {
+  const recent = perfData.slice(-10);
+  const wins = recent.filter((p) => p.pnl_pct > 0).length;
+  const losses = recent.filter((p) => p.pnl_pct < 0).length;
+  const oor = recent.filter((p) => isOorCloseReason(p.close_reason) || Number(p.range_efficiency ?? 100) < 40).length;
+  const lowYield = recent.filter((p) => isLowYieldCloseReason(p.close_reason) || feeYieldPct(p) < 1).length;
+  const dump = recent.filter((p) => isDumpCloseReason(p.close_reason) || Number(p.pnl_pct ?? 0) <= -5).length;
+  return {
+    sample: recent.length,
+    wins,
+    losses,
+    oor,
+    lowYield,
+    dump,
+  };
+}
+
+function formatDeterministicLearningReport(result, config, perfData) {
+  const context = summarizeLearningContext(perfData);
+  const status = result.applied
+    ? (result.mode === "apply_live" ? "Config Live Diubah" : "Config Dry-Run Diubah")
+    : "Saran Config Baru";
+  const modeNote = result.mode === "apply_live"
+    ? "Mode live aktif. Perubahan ini memengaruhi keputusan bot dengan modal nyata."
+    : "Mode dry-run/saran. Perubahan ini belum menyentuh live capital.";
+  const reasons = Object.values(result.rationale || {})
+    .slice(0, 4)
+    .map((reason) => `- ${reason}`)
+    .join("\n");
+  const aiAccepted = Object.keys(result.learningAi?.accepted || {});
+  const aiConfirmed = Object.keys(result.learningAi?.confirmed || {});
+
+  return [
+    "**Laporan AI Learning Meridian**",
+    "",
+    `**Status:** ${status}`,
+    "",
+    "**Ringkasan Singkat:**",
+    `Agent menganalisis ${context.sample} posisi terakhir: ${context.wins} profit dan ${context.losses} loss. Perubahan dibuat untuk mengurangi pola loss yang mulai berulang.`,
+    "",
+    "**Perubahan Config:**",
+    formatTuneChanges(result.changes),
+    "",
+    "**Alasan Learning:**",
+    reasons || "- Belum ada alasan rinci.",
+    "",
+    "**Sumber Analisis:**",
+    aiAccepted.length
+      ? `Rule lokal + AI Learning (${aiAccepted.map((key) => AUTOTUNE_LABELS[key] || key).join(", ")}).`
+      : aiConfirmed.length
+        ? `Rule lokal, dikonfirmasi AI Learning (${aiConfirmed.map((key) => AUTOTUNE_LABELS[key] || key).join(", ")}).`
+      : "Rule lokal dengan guardrail risiko.",
+    "",
+    "**Dampak Untuk User Awam:**",
+    "Bot akan menyesuaikan filter pool atau range LP berdasarkan pengalaman posisi sebelumnya. Tujuannya bukan menjamin profit, tapi mengurangi pengulangan pola yang merugikan.",
+    "",
+    "**Mode Saat Ini:**",
+    `${result.mode} - ${modeNote}`,
+    "",
+    "**Batas Risiko:**",
+    `Perubahan maksimal per siklus: ${Math.round((config.autoTune?.maxChangePct ?? MAX_CHANGE_PER_STEP) * 100)}%. Minimal sampel: ${config.autoTune?.minSamples ?? MIN_EVOLVE_POSITIONS} posisi.`,
+  ].join("\n");
+}
+
+async function buildLearningAiReport(result, config, perfData) {
+  const provider = config.learningAi;
+  if (!provider?.enabled || !provider.baseUrl || !provider.apiKey || !provider.model) return null;
+
+  const client = new OpenAI({
+    baseURL: provider.baseUrl,
+    apiKey: provider.apiKey,
+    timeout: 60_000,
+  });
+
+  const context = summarizeLearningContext(perfData);
+  const response = await client.chat.completions.create({
+    model: provider.model,
+    temperature: 0.2,
+    max_tokens: 700,
+    messages: [
+      {
+        role: "user",
+        content: [
+          "Buat laporan Telegram berbahasa Indonesia untuk user awam LP.",
+          "Kamu adalah AI Learning Meridian. Jangan campur bahasa Inggris kecuali istilah umum DeFi seperti LP, fee, dry-run.",
+          "Jangan pakai tabel. Jangan bahas proses berpikir. Jangan menjanjikan profit.",
+          "Gunakan format ini:",
+          "**Laporan AI Learning Meridian**",
+          "",
+          "**Status:** <status>",
+          "",
+          "**Ringkasan Singkat:**",
+          "<2 kalimat>",
+          "",
+          "**Perubahan Config:**",
+          "- <nama>: <nilai>",
+          "",
+          "**Alasan Learning:**",
+          "- <alasan awam>",
+          "",
+          "**Sumber Analisis:**",
+          "<rule lokal saja atau rule lokal + AI Learning>",
+          "",
+          "**Dampak Untuk User Awam:**",
+          "<2 kalimat>",
+          "",
+          "**Mode Saat Ini:**",
+          "<mode dan artinya>",
+          "",
+          "DATA:",
+          JSON.stringify({
+            status: result.applied ? "applied" : "suggested",
+            mode: result.mode,
+            changes: result.changes,
+            rationale: result.rationale,
+            learningAi: result.learningAi || null,
+            recentPerformance: context,
+            maxChangePct: config.autoTune?.maxChangePct,
+            minSamples: config.autoTune?.minSamples,
+          }),
+        ].join("\n"),
+      },
+    ],
+  });
+
+  const content = response.choices?.[0]?.message?.content?.trim();
+  if (!content) return null;
+  return content.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+async function notifyAutoTuneToTelegram(result, config, perfData) {
+  if (!telegramEnabled()) return;
+  try {
+    let report = null;
+    try {
+      report = await buildLearningAiReport(result, config, perfData);
+    } catch (error) {
+      log("learning_ai_warn", `Learning AI Telegram report failed: ${error.message}`);
+    }
+    await sendMarkdown(report || formatDeterministicLearningReport(result, config, perfData));
+  } catch (error) {
+    log("telegram_warn", `Auto-tune Telegram notification failed: ${error.message}`);
+  }
+}
 
 /**
  * Analyze closed position performance and evolve screening thresholds.

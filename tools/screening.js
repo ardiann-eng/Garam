@@ -3,11 +3,15 @@ import { config } from "../config.js";
 import { isBlacklisted } from "../token-blacklist.js";
 import { isDevBlocked, getBlockedDevs } from "../dev-blocklist.js";
 import { log } from "../logger.js";
+import { auditScreeningResult } from "../audit-log.js";
 import { isBaseMintOnCooldown, isPoolOnCooldown } from "../pool-memory.js";
-import { confirmIndicatorPreset } from "./chart-indicators.js";
+import { confirmIndicatorPreset, confirmRsiMacdExit } from "./chart-indicators.js";
 import { getAgentMeridianBase, getAgentMeridianHeaders } from "./agent-meridian.js";
+import { getTrackedPosition } from "../state.js";
 
 let _connection = null;
+let _screeningSourceSnapshotLogged = false;
+let _screeningFilterSnapshotLogged = false;
 function getConnection() {
   if (!_connection) {
     _connection = new Connection(process.env.RPC_URL || "https://api.mainnet-beta.solana.com", "confirmed");
@@ -18,6 +22,9 @@ function getConnection() {
 const DATAPI_JUP = "https://datapi.jup.ag/v1";
 
 const POOL_DISCOVERY_BASE = "https://pool-discovery-api.datapi.meteora.ag";
+const DLMM_DATAPI_BASE = "https://dlmm.datapi.meteora.ag";
+const BIRDEYE_TRENDING_URL = "https://public-api.birdeye.so/defi/token_trending";
+const DEXSCREENER_BOOSTS_URL = "https://api.dexscreener.com/token-boosts/latest/v1";
 const MIN_VOLATILITY_TIMEFRAME = "30m";
 const TIMEFRAME_MINUTES = {
   "5m": 5,
@@ -28,6 +35,103 @@ const TIMEFRAME_MINUTES = {
   "12h": 720,
   "24h": 1440,
 };
+
+export async function shouldExitByRsiMacd(position) {
+  const rsiMacd = config.exitLogic?.rsiMacd || {};
+  if (!rsiMacd.enabled) {
+    return { triggered: false, reason: "RSI+MACD exit disabled" };
+  }
+
+  const currentPnl = Number(position?.pnl_pct);
+  const minPnlPct = Number(rsiMacd.minPnlPct ?? 0);
+  if (!Number.isFinite(currentPnl) || currentPnl < minPnlPct) {
+    return {
+      triggered: false,
+      reason: `RSI+MACD exit guarded: PnL ${Number.isFinite(currentPnl) ? currentPnl.toFixed(2) : "n/a"}% < min ${minPnlPct}%`,
+    };
+  }
+
+  const minAgeMinutes = Number(rsiMacd.minAgeMinutes ?? 0);
+  const ageMinutes = Number(position?.age_minutes);
+  if (Number.isFinite(minAgeMinutes) && minAgeMinutes > 0 && Number.isFinite(ageMinutes) && ageMinutes < minAgeMinutes) {
+    return {
+      triggered: false,
+      reason: `RSI+MACD exit guarded: age ${ageMinutes}m < min ${minAgeMinutes}m`,
+    };
+  }
+
+  const tracked = getTrackedPosition(position?.position);
+  if (rsiMacd.requirePriorDrawdown) {
+    const maxDrawdown = Number(tracked?.max_drawdown_pnl_pct ?? currentPnl);
+    const minPriorDrawdownPct = Number(rsiMacd.minPriorDrawdownPct ?? -5);
+    if (!Number.isFinite(maxDrawdown) || maxDrawdown > minPriorDrawdownPct) {
+      return {
+        triggered: false,
+        reason: `RSI+MACD exit guarded: max drawdown ${Number.isFinite(maxDrawdown) ? maxDrawdown.toFixed(2) : "n/a"}% has not reached ${minPriorDrawdownPct}%`,
+      };
+    }
+  }
+
+  const mint = position?.base_mint || position?.base?.mint;
+  if (!mint) {
+    return { triggered: false, reason: "RSI+MACD exit skipped: missing base mint" };
+  }
+
+  const confirmation = await confirmRsiMacdExit({
+    mint,
+    rsiThreshold: Number(rsiMacd.rsiThreshold ?? 70),
+    useMacd: rsiMacd.useMacd !== false,
+  });
+
+  if (!confirmation.confirmed) {
+    return {
+      triggered: false,
+      reason: confirmation.reason,
+      confirmation,
+    };
+  }
+
+  const confirmedInterval = confirmation.intervals?.find((entry) => entry.confirmed);
+  const signal = confirmedInterval?.signal || null;
+  return {
+    triggered: true,
+    reason: `RSI+MACD Rebound Exit: ${confirmedInterval?.reason || confirmation.reason}; guarded by PnL ${currentPnl.toFixed(2)}% >= ${minPnlPct}%`,
+    signal,
+    confirmation,
+  };
+}
+
+export function shouldTriggerSafetyExit(position) {
+  const safety = config.exitLogic?.safetyExit || {};
+  const conservativeAllowed = !safety.conservativeModeOnly || !!safety.conservativeMode;
+  if (!safety.enabled || !conservativeAllowed) {
+    return {
+      triggered: false,
+      reason: safety.enabled ? "Safety Exit inactive outside conservative mode" : "Safety Exit disabled",
+    };
+  }
+
+  const tracked = getTrackedPosition(position?.position);
+  if (!tracked?.safety_exit_active) {
+    return { triggered: false, reason: "Safety Exit not armed" };
+  }
+
+  const currentPnl = Number(position?.pnl_pct);
+  const target = Number(tracked.safety_exit_take_profit_pct ?? safety.newTakeProfitPct ?? 0);
+  if (!Number.isFinite(currentPnl) || currentPnl < target) {
+    return {
+      triggered: false,
+      reason: `Safety Exit armed: waiting for PnL >= ${target}% (current ${Number.isFinite(currentPnl) ? currentPnl.toFixed(2) : "n/a"}%)`,
+    };
+  }
+
+  const drawdown = Number(tracked.max_drawdown_pnl_pct ?? safety.maxDrawdownTriggerPct ?? 0);
+  return {
+    triggered: true,
+    reason: `Safety Exit: Max Drawdown ${Number.isFinite(drawdown) ? drawdown.toFixed(2) : "n/a"}% -> TP ${target}%, current PnL ${currentPnl.toFixed(2)}%`,
+    tracked,
+  };
+}
 const PVP_SHORTLIST_LIMIT = 2;
 const PVP_RIVAL_LIMIT = 2;
 const PVP_MIN_ACTIVE_TVL = 5_000;
@@ -43,7 +147,10 @@ function scoreCandidate(pool) {
   const organic = Number(pool.organic_score || 0);
   const volume = Number(pool.volume_window || 0);
   const holders = Number(pool.holders || 0);
-  return feeTvl * 1000 + organic * 10 + volume / 100 + holders / 100;
+  const reboundBoost = pool.special_mode === "rebound"
+    ? Number(config.specialModes?.rebound?.scoreBoost ?? 1.15)
+    : 1;
+  return (feeTvl * 1000 + organic * 10 + volume / 100 + holders / 100) * reboundBoost;
 }
 
 function numeric(value) {
@@ -57,10 +164,244 @@ function isUsableVolatility(value) {
   return Number.isFinite(n) && n > 0;
 }
 
+const _reboundTriggerMemory = new Map();
+
+function positiveNumber(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function numberOrNull(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function getReboundCooldownKey(pool) {
+  return getPoolBaseMint(pool) || pool?.base?.mint || pool?.pool_address || pool?.pool || null;
+}
+
+function cleanupReboundMemory(cooldownMs) {
+  const now = Date.now();
+  for (const [key, timestamp] of _reboundTriggerMemory.entries()) {
+    if (now - timestamp > cooldownMs) _reboundTriggerMemory.delete(key);
+  }
+}
+
+function computeReboundHypeScore(pool) {
+  let score = 0;
+  if (pool?.external_signal) score += 25;
+  if (pool?.discord_signal) score += 25;
+  score += Math.min(25, Number(pool?.discord_signal_count || 0) * 5);
+  score += Math.min(15, Number(pool?.external_source_score || 0) / 10);
+  score += Math.min(20, Number(pool?.organic_score ?? pool?.base?.organic ?? 0) / 5);
+  score += Math.min(15, Number(pool?.fee_active_tvl_ratio || 0) * 100);
+  return Math.round(score);
+}
+
+export function shouldTriggerReboundMode(poolData, reboundConfig = config.specialModes?.rebound) {
+  const r = reboundConfig || {};
+  if (!r.enabled) return { triggered: false, reason: "rebound mode disabled" };
+
+  const minDropPct = Math.max(0, Number(r.minDropPct ?? 35));
+  const maxDropPct = Math.max(minDropPct, Number(r.maxDropPct ?? 70));
+  const minVolume = Math.max(0, Number(r.minVolume ?? 5_000));
+  const minLiquidity = Math.max(0, Number(r.minLiquidityForRebound ?? 15_000));
+  const minFeeActiveTvlRatio = Math.max(0, Number(r.minFeeActiveTvlRatio ?? 0.05));
+  const minVolumeTrendRatio = Math.max(0, Number(r.minVolumeTrendRatio ?? 0.6));
+  const minHypeScore = Math.max(0, Number(r.minHypeScore ?? 20));
+  const minOrganic = Math.max(0, Number(r.minOrganic ?? 50));
+  const cooldownMs = Math.max(1, Number(r.cooldownMinutes ?? 180)) * 60_000;
+
+  cleanupReboundMemory(cooldownMs);
+
+  const priceChanges = [
+    numberOrNull(poolData?.price_change_1h_pct),
+    numberOrNull(poolData?.price_change_4h_pct),
+    numberOrNull(poolData?.price_change_pct),
+  ].filter((value) => value != null);
+  const negativeChanges = priceChanges.filter((value) => value < 0);
+  const worstDropPct = negativeChanges.length ? Math.min(...negativeChanges) : null;
+  const dropAbs = worstDropPct == null ? null : Math.abs(worstDropPct);
+
+  if (dropAbs == null) {
+    return { triggered: false, reason: "missing 1h/4h price-drop data" };
+  }
+  if (dropAbs < minDropPct) {
+    return { triggered: false, reason: `drop ${dropAbs.toFixed(1)}% below min ${minDropPct}%` };
+  }
+  if (dropAbs > maxDropPct) {
+    return { triggered: false, reason: `drop ${dropAbs.toFixed(1)}% above max ${maxDropPct}%` };
+  }
+
+  const volume1h = positiveNumber(poolData?.volume_1h);
+  const volume4h = positiveNumber(poolData?.volume_4h);
+  const volumeWindow = positiveNumber(poolData?.volume_window);
+  const liveVolume = volume1h ?? volumeWindow ?? 0;
+  if (liveVolume < minVolume) {
+    return { triggered: false, reason: `volume $${Math.round(liveVolume)} below min $${minVolume}` };
+  }
+
+  const volumeTrendRatio = volume1h != null && volume4h != null && volume4h > 0
+    ? volume1h / (volume4h / 4)
+    : null;
+  if (volumeTrendRatio != null && volumeTrendRatio < minVolumeTrendRatio) {
+    return {
+      triggered: false,
+      reason: `volume trend ${volumeTrendRatio.toFixed(2)}x below min ${minVolumeTrendRatio}x`,
+    };
+  }
+
+  const tvl = positiveNumber(poolData?.tvl ?? poolData?.active_tvl);
+  if (tvl == null || tvl < minLiquidity) {
+    return { triggered: false, reason: `TVL $${Math.round(tvl ?? 0)} below rebound min $${minLiquidity}` };
+  }
+
+  const feeActiveTvlRatio = numberOrNull(poolData?.fee_active_tvl_ratio);
+  if (feeActiveTvlRatio == null || feeActiveTvlRatio < minFeeActiveTvlRatio) {
+    return {
+      triggered: false,
+      reason: `fee/TVL ${feeActiveTvlRatio ?? "unknown"} below rebound min ${minFeeActiveTvlRatio}`,
+    };
+  }
+
+  const organic = numberOrNull(poolData?.organic_score ?? poolData?.base?.organic);
+  if (organic != null && organic < minOrganic) {
+    return { triggered: false, reason: `organic ${organic} below rebound min ${minOrganic}` };
+  }
+
+  const hasExternalSignal = Boolean(
+    poolData?.external_signal ||
+    poolData?.discord_signal ||
+    Number(poolData?.discord_signal_count || 0) > 0 ||
+    (Array.isArray(poolData?.external_sources) && poolData.external_sources.length > 0),
+  );
+  if (r.requireExternalSignal && !hasExternalSignal) {
+    return { triggered: false, reason: "missing Discord/external hype signal" };
+  }
+
+  const hypeScore = computeReboundHypeScore(poolData);
+  if (hypeScore < minHypeScore) {
+    return { triggered: false, reason: `hype score ${hypeScore} below min ${minHypeScore}` };
+  }
+
+  const cooldownKey = getReboundCooldownKey(poolData);
+  const lastTriggeredAt = cooldownKey ? _reboundTriggerMemory.get(cooldownKey) : null;
+  if (lastTriggeredAt && Date.now() - lastTriggeredAt < cooldownMs) {
+    const minutesLeft = Math.ceil((cooldownMs - (Date.now() - lastTriggeredAt)) / 60_000);
+    return { triggered: false, reason: `rebound cooldown active (${minutesLeft}m left)` };
+  }
+
+  if (cooldownKey) _reboundTriggerMemory.set(cooldownKey, Date.now());
+
+  return {
+    triggered: true,
+    mode: "rebound",
+    reason: `drop ${worstDropPct.toFixed(1)}% with volume $${Math.round(liveVolume)} and hype score ${hypeScore}`,
+    metrics: {
+      drop_pct: Number(worstDropPct.toFixed(2)),
+      drop_abs_pct: Number(dropAbs.toFixed(2)),
+      price_change_1h_pct: numberOrNull(poolData?.price_change_1h_pct),
+      price_change_4h_pct: numberOrNull(poolData?.price_change_4h_pct),
+      volume_1h: volume1h,
+      volume_4h: volume4h,
+      volume_trend_ratio: volumeTrendRatio != null ? Number(volumeTrendRatio.toFixed(2)) : null,
+      hype_score: hypeScore,
+      tvl,
+      fee_active_tvl_ratio: feeActiveTvlRatio,
+    },
+    deployHint: {
+      tool: "deploy_rebound_position",
+      strategy: "rebound_composite",
+      bidAskAllocationPct: Number(r.bidAskAllocationPct ?? 50),
+      spotAllocationPct: Number(r.spotAllocationPct ?? 50),
+      upperRangePct: Number(r.upperRangePct ?? 150),
+      stopLossPct: Number(r.stopLossPct ?? -18),
+      takeProfitPct: Number(r.takeProfitPct ?? 25),
+      maxHoldMinutes: Number(r.maxHoldMinutes ?? 180),
+      dryRunOnly: r.dryRunOnly !== false,
+    },
+  };
+}
+
 function includesCaseInsensitive(values, value) {
   if (!Array.isArray(values) || values.length === 0 || !value) return false;
   const needle = String(value).toLowerCase();
   return values.some((entry) => String(entry).toLowerCase() === needle);
+}
+
+function incrementCounter(target, key, amount = 1) {
+  if (!target || !key) return;
+  target[key] = (target[key] || 0) + amount;
+}
+
+function countUniqueBaseMints(pools) {
+  if (!Array.isArray(pools)) return 0;
+  return new Set(pools.map(getPoolBaseMint).filter(Boolean)).size;
+}
+
+function mergeUniqueStrings(...values) {
+  const out = [];
+  const seen = new Set();
+  for (const value of values.flat()) {
+    if (!value) continue;
+    const key = String(value).trim();
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(key);
+  }
+  return out;
+}
+
+function mergePoolCandidateMaps(primaryPools, extraPools) {
+  const byPool = new Map();
+  for (const pool of [...(primaryPools || []), ...(extraPools || [])]) {
+    if (!pool?.pool_address) continue;
+    const existing = byPool.get(pool.pool_address);
+    if (!existing) {
+      byPool.set(pool.pool_address, pool);
+      continue;
+    }
+    byPool.set(pool.pool_address, {
+      ...existing,
+      ...pool,
+      external_signal: Boolean(existing.external_signal || pool.external_signal),
+      external_sources: mergeUniqueStrings(existing.external_sources, pool.external_sources),
+      external_source_score: Math.max(
+        Number(existing.external_source_score || 0),
+        Number(pool.external_source_score || 0),
+      ),
+      external_source_rank: Math.min(
+        Number(existing.external_source_rank || Number.MAX_SAFE_INTEGER),
+        Number(pool.external_source_rank || Number.MAX_SAFE_INTEGER),
+      ),
+    });
+  }
+  return Array.from(byPool.values());
+}
+
+function formatScanStats(stats = {}) {
+  const parts = [
+    `api_total=${stats.api_total ?? "?"}`,
+    `api_returned=${stats.api_returned ?? "?"}`,
+    `tokens_returned=${stats.tokens_returned ?? "?"}`,
+    `external_signals=${stats.external_signals ?? 0}`,
+    `external_pools=${stats.external_pools ?? 0}`,
+    `discovery_pass=${stats.discovery_passed ?? "?"}`,
+    `discovery_reject=${stats.discovery_rejected ?? 0}`,
+    `blacklist_reject=${stats.blacklist_rejected ?? 0}`,
+    `bot_basic_pass=${stats.bot_basic_passed ?? "?"}`,
+    `bot_basic_reject=${stats.bot_basic_rejected ?? 0}`,
+    `pvp_reject=${stats.pvp_rejected ?? 0}`,
+    `dev_reject=${stats.dev_rejected ?? 0}`,
+    `indicator_reject=${stats.indicator_rejected ?? 0}`,
+    `quote_reject=${stats.quote_rejected ?? 0}`,
+    `concentration_reject=${stats.concentration_rejected ?? 0}`,
+    `safety_reject=${stats.safety_rejected ?? 0}`,
+    `rebound_trigger=${stats.rebound_triggered ?? 0}`,
+    `rebound_reject=${stats.rebound_rejected ?? 0}`,
+    `final_candidates=${stats.final_candidates ?? "?"}`,
+  ];
+  return parts.join(" | ");
 }
 
 function getPoolLaunchpad(pool) {
@@ -71,6 +412,85 @@ function getPoolLaunchpad(pool) {
     pool?.launchpad ||
     pool?.launchpad_platform ||
     null;
+}
+
+function isPumpfunLaunchpad(launchpad) {
+  const value = String(launchpad || "").trim().toLowerCase().replace(/\s+/g, "");
+  return value === "pump.fun" || value === "pumpfun" || value === "pump";
+}
+
+function getPoolCreatedAt(pool) {
+  return numeric(
+    pool?.pool_created_at ??
+    pool?.created_at ??
+    pool?.pair_created_at ??
+    pool?.pairCreatedAt,
+  );
+}
+
+function getMigrationCreatedAt(pool, s) {
+  const poolCreatedAt = getPoolCreatedAt(pool);
+  if (poolCreatedAt != null) {
+    return {
+      createdAt: poolCreatedAt,
+      source: "pool_created_at",
+      confidence: "high",
+    };
+  }
+
+  if (s?.migratedPumpfunUseTokenAgeFallback) {
+    const tokenCreatedAt = numeric(pool?.token_x?.created_at);
+    if (tokenCreatedAt != null) {
+      return {
+        createdAt: tokenCreatedAt,
+        source: "base_token_created_at",
+        confidence: "low",
+      };
+    }
+  }
+
+  return {
+    createdAt: null,
+    source: null,
+    confidence: "missing",
+  };
+}
+
+function getMigratedPumpfunRejectReason(pool, s) {
+  if (!s?.migratedPumpfunMode) return null;
+
+  const launchpad = getPoolLaunchpad(pool);
+  if (!launchpad && (pool?.external_signal || pool?.discord_signal)) {
+    return "launchpad unknown is not trusted for migrated Pump.fun external/signal candidate";
+  }
+  if (launchpad && !isPumpfunLaunchpad(launchpad)) {
+    return `launchpad ${launchpad || "unknown"} is not pump.fun`;
+  }
+
+  const migration = getMigrationCreatedAt(pool, s);
+  if (migration.createdAt == null) {
+    return "missing pool_created_at for migrated Pump.fun age check";
+  }
+
+  const maxHours = numeric(s.migratedPumpfunMaxMigrationAgeHours);
+  if (maxHours != null) {
+    const minCreatedAt = Date.now() - maxHours * 3_600_000;
+    if (migration.createdAt < minCreatedAt) {
+      const ageHours = (Date.now() - migration.createdAt) / 3_600_000;
+      return `migration age ${ageHours.toFixed(2)}h above max ${maxHours}h (${migration.source})`;
+    }
+  }
+
+  const minMinutes = numeric(s.migratedPumpfunMinMigrationAgeMinutes);
+  if (minMinutes != null && minMinutes > 0) {
+    const maxCreatedAt = Date.now() - minMinutes * 60_000;
+    if (migration.createdAt > maxCreatedAt) {
+      const ageMinutes = (Date.now() - migration.createdAt) / 60_000;
+      return `migration age ${ageMinutes.toFixed(0)}m below min ${minMinutes}m (${migration.source})`;
+    }
+  }
+
+  return null;
 }
 
 function getPoolBaseMint(pool) {
@@ -110,6 +530,8 @@ function getRawPoolScreeningRejectReason(pool, s) {
   if (pool?.quote_token_has_critical_warnings === true) return "quote token has critical warnings";
   if (pool?.base_token_has_high_single_ownership === true) return "base token has high single ownership";
   if (pool?.pool_type && pool.pool_type !== "dlmm") return `pool_type ${pool.pool_type} is not dlmm`;
+  const migratedPumpfunReject = getMigratedPumpfunRejectReason(pool, s);
+  if (migratedPumpfunReject) return migratedPumpfunReject;
 
   if (mcap == null || mcap < s.minMcap) return `mcap ${mcap ?? "unknown"} below minMcap ${s.minMcap}`;
   if (mcap > s.maxMcap) return `mcap ${mcap} above maxMcap ${s.maxMcap}`;
@@ -243,11 +665,281 @@ async function applyVolatilityTimeframe(rawPools, sourceTimeframe) {
   return rawPools;
 }
 
+async function enrichReboundTimeframes(pools) {
+  const rebound = config.specialModes?.rebound;
+  if (!rebound?.enabled || !Array.isArray(pools) || pools.length === 0) return;
+
+  const results = await Promise.allSettled(
+    pools.map(async (pool) => {
+      if (!pool?.pool) return null;
+      const [oneHour, fourHour] = await Promise.all([
+        fetchPoolDiscoveryDetail({ poolAddress: pool.pool, timeframe: "1h" }).catch(() => null),
+        fetchPoolDiscoveryDetail({ poolAddress: pool.pool, timeframe: "4h" }).catch(() => null),
+      ]);
+      return { pool, oneHour, fourHour };
+    }),
+  );
+
+  for (const result of results) {
+    if (result.status !== "fulfilled" || !result.value) continue;
+    const { pool, oneHour, fourHour } = result.value;
+    pool.price_change_1h_pct = fix(oneHour?.pool_price_change_pct, 2);
+    pool.price_change_4h_pct = fix(fourHour?.pool_price_change_pct, 2);
+    pool.volume_1h = round(oneHour?.volume);
+    pool.volume_4h = round(fourHour?.volume);
+    pool.rebound_volume_trend_ratio = pool.volume_1h != null && pool.volume_4h > 0
+      ? fix(pool.volume_1h / (pool.volume_4h / 4), 2)
+      : null;
+  }
+}
+
 async function searchAssetsBySymbol(symbol) {
   const res = await fetch(`${DATAPI_JUP}/assets/search?query=${encodeURIComponent(symbol)}`);
   if (!res.ok) throw new Error(`assets/search ${res.status}`);
   const data = await res.json();
   return Array.isArray(data) ? data : [data];
+}
+
+function getScreeningSourceConfig() {
+  const source = config.screeningSources || {};
+  const birdeyeApiKey = source.birdeyeApiKey || process.env.BIRDEYE_API_KEY || null;
+  return {
+    mode: source.externalSourceMode || "merge",
+    resolveLimit: Math.max(0, Number(source.externalResolveLimit ?? 30)),
+    externalPoolMinTvl: Math.max(0, Number(source.externalPoolMinTvl ?? 5_000)),
+    birdeyeTrendingEnabled: Boolean(source.birdeyeTrendingEnabled && birdeyeApiKey),
+    birdeyeApiKey,
+    birdeyeTrendingLimit: Math.max(0, Number(source.birdeyeTrendingLimit ?? 25)),
+    dexscreenerBoostsEnabled: Boolean(source.dexscreenerBoostsEnabled),
+    dexscreenerBoostsLimit: Math.max(0, Number(source.dexscreenerBoostsLimit ?? 20)),
+  };
+}
+
+function logScreeningSourceSnapshot(sourceConfig) {
+  if (_screeningSourceSnapshotLogged) return;
+  _screeningSourceSnapshotLogged = true;
+  log(
+    "screening_sources",
+    [
+      `primary=meteora_pool_discovery(${POOL_DISCOVERY_BASE})`,
+      `dlmm_resolve=${DLMM_DATAPI_BASE}`,
+      `external_mode=${sourceConfig.mode}`,
+      `dexscreener_boosts=${sourceConfig.dexscreenerBoostsEnabled ? "on" : "off"} limit=${sourceConfig.dexscreenerBoostsLimit}`,
+      `birdeye_trending=${sourceConfig.birdeyeTrendingEnabled ? "on" : "off"} limit=${sourceConfig.birdeyeTrendingLimit}`,
+      `discord_signals=${config.screening.useDiscordSignals ? config.screening.discordSignalMode : "off"}`,
+      `jupiter_audit=${DATAPI_JUP}`,
+      "rugcheck=api.rugcheck.xyz",
+      `rpc=${process.env.RPC_URL || "https://api.mainnet-beta.solana.com"}`,
+    ].join(" | "),
+  );
+}
+
+function logScreeningFilterSnapshot(s) {
+  if (_screeningFilterSnapshotLogged) return;
+  _screeningFilterSnapshotLogged = true;
+  log(
+    "screening_filters",
+    [
+      `minTvl=${s.minTvl}`,
+      `maxTvl=${s.maxTvl ?? "none"}`,
+      `minVolume=${s.minVolume}`,
+      `minOrganic=${s.minOrganic}`,
+      `minHolders=${s.minHolders}`,
+      `maxTop10Pct=${s.maxTop10Pct}`,
+      `minFeeActiveTvlRatio=${s.minFeeActiveTvlRatio}`,
+      `allowedLaunchpads=${Array.isArray(s.allowedLaunchpads) && s.allowedLaunchpads.length ? s.allowedLaunchpads.join(",") : "any"}`,
+      `migratedPumpfun=${s.migratedPumpfunMode ? `${s.migratedPumpfunMinMigrationAgeMinutes ?? 0}m-${s.migratedPumpfunMaxMigrationAgeHours ?? "?"}h` : "off"}`,
+    ].join(" | "),
+  );
+}
+
+function normalizeSignalMint(value) {
+  const mint = String(value || "").trim();
+  try {
+    return new PublicKey(mint).toBase58();
+  } catch {
+    return null;
+  }
+}
+
+function unwrapListPayload(data, keys = []) {
+  if (Array.isArray(data)) return data;
+  for (const key of keys) {
+    const value = data?.[key];
+    if (Array.isArray(value)) return value;
+  }
+  if (Array.isArray(data?.data)) return data.data;
+  if (Array.isArray(data?.data?.tokens)) return data.data.tokens;
+  if (Array.isArray(data?.data?.items)) return data.data.items;
+  return [];
+}
+
+async function fetchBirdeyeTrendingSignals(sourceConfig) {
+  if (!sourceConfig.birdeyeApiKey) {
+    if (config.screeningSources?.birdeyeTrendingEnabled) {
+      log("screening", "Birdeye trending skipped: missing BIRDEYE_API_KEY/birdeyeApiKey");
+    }
+    return [];
+  }
+  if (!sourceConfig.birdeyeTrendingEnabled || sourceConfig.birdeyeTrendingLimit <= 0) return [];
+
+  const url = new URL(BIRDEYE_TRENDING_URL);
+  url.searchParams.set("sort_by", "rank");
+  url.searchParams.set("sort_type", "asc");
+  url.searchParams.set("offset", "0");
+  url.searchParams.set("limit", String(sourceConfig.birdeyeTrendingLimit));
+
+  const res = await fetch(url, {
+    headers: {
+      "X-API-KEY": sourceConfig.birdeyeApiKey,
+      "x-chain": "solana",
+      accept: "application/json",
+    },
+  });
+  if (!res.ok) throw new Error(`Birdeye trending ${res.status}`);
+  const data = await res.json();
+  const items = unwrapListPayload(data, ["tokens", "items"]);
+
+  return items
+    .map((item, index) => {
+      const mint = normalizeSignalMint(
+        item?.address ||
+        item?.mint ||
+        item?.tokenAddress ||
+        item?.token_address,
+      );
+      if (!mint) return null;
+      return {
+        mint,
+        source: "birdeye_trending",
+        rank: Number(item?.rank ?? index + 1),
+        score: Number(item?.liquidity ?? item?.volume24hUSD ?? item?.volume24h ?? item?.volume_24h ?? 0) || 0,
+      };
+    })
+    .filter(Boolean);
+}
+
+async function fetchDexScreenerBoostSignals(sourceConfig) {
+  if (!sourceConfig.dexscreenerBoostsEnabled || sourceConfig.dexscreenerBoostsLimit <= 0) return [];
+
+  const res = await fetch(DEXSCREENER_BOOSTS_URL, {
+    headers: { accept: "application/json" },
+  });
+  if (!res.ok) throw new Error(`DexScreener boosts ${res.status}`);
+  const data = await res.json();
+  const items = unwrapListPayload(data, ["boosts", "pairs", "tokens"]);
+
+  return items
+    .filter((item) => String(item?.chainId || item?.chain || "").toLowerCase() === "solana")
+    .slice(0, sourceConfig.dexscreenerBoostsLimit)
+    .map((item, index) => {
+      const mint = normalizeSignalMint(item?.tokenAddress || item?.baseToken?.address || item?.address);
+      if (!mint) return null;
+      return {
+        mint,
+        source: "dexscreener_boosts",
+        rank: index + 1,
+        score: Number(item?.amount ?? item?.totalAmount ?? 0) || 0,
+      };
+    })
+    .filter(Boolean);
+}
+
+async function fetchMeteoraPoolsForExternalSignal(signal, sourceConfig) {
+  const filter = `tvl>${sourceConfig.externalPoolMinTvl}`;
+  const url = `${DLMM_DATAPI_BASE}/pools?query=${encodeURIComponent(signal.mint)}` +
+    `&sort_by=${encodeURIComponent("tvl:desc")}` +
+    `&filter_by=${encodeURIComponent(filter)}`;
+
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`external pool resolve ${res.status}`);
+  const data = await res.json();
+  const pools = Array.isArray(data?.data) ? data.data : [];
+
+  return pools
+    .map((pool) => ({
+      ...pool,
+      pool_address: pool?.pool_address || pool?.address || pool?.poolAddress,
+    }))
+    .filter((pool) => pool?.pool_address && (
+      pool?.token_x?.address === signal.mint ||
+      pool?.token_y?.address === signal.mint
+    ))
+    .slice(0, 2)
+    .map((pool) => ({
+      ...pool,
+      external_signal: true,
+      external_sources: mergeUniqueStrings(pool.external_sources, [signal.source]),
+      external_source_rank: signal.rank || null,
+      external_source_score: signal.score || 0,
+    }));
+}
+
+async function fetchExternalSourcePools(timeframe) {
+  const sourceConfig = getScreeningSourceConfig();
+  logScreeningSourceSnapshot(sourceConfig);
+  const disabled = sourceConfig.mode === "off" || sourceConfig.mode === false || sourceConfig.resolveLimit <= 0;
+  if (disabled) return { pools: [], stats: { external_signals: 0, external_pools: 0 } };
+
+  const settled = await Promise.allSettled([
+    fetchBirdeyeTrendingSignals(sourceConfig),
+    fetchDexScreenerBoostSignals(sourceConfig),
+  ]);
+
+  const signals = [];
+  for (const result of settled) {
+    if (result.status === "fulfilled") {
+      signals.push(...result.value);
+    } else {
+      log("screening", `External source fetch failed: ${result.reason?.message || result.reason}`);
+    }
+  }
+
+  const byMint = new Map();
+  for (const signal of signals) {
+    const existing = byMint.get(signal.mint);
+    if (!existing) {
+      byMint.set(signal.mint, {
+        ...signal,
+        sources: [signal.source],
+      });
+      continue;
+    }
+    existing.rank = Math.min(Number(existing.rank || Number.MAX_SAFE_INTEGER), Number(signal.rank || Number.MAX_SAFE_INTEGER));
+    existing.score = Math.max(Number(existing.score || 0), Number(signal.score || 0));
+    existing.source = existing.source || signal.source;
+    existing.sources = mergeUniqueStrings(existing.sources, [signal.source]);
+  }
+
+  const uniqueSignals = Array.from(byMint.values())
+    .sort((a, b) => Number(a.rank || 9999) - Number(b.rank || 9999))
+    .slice(0, sourceConfig.resolveLimit);
+
+  if (uniqueSignals.length === 0) {
+    return { pools: [], stats: { external_signals: 0, external_pools: 0 } };
+  }
+
+  const resolved = await mapLimit(uniqueSignals, 3, async (signal) => {
+    const pools = await fetchMeteoraPoolsForExternalSignal(signal, sourceConfig);
+    return pools.map((pool) => ({
+      ...pool,
+      external_sources: mergeUniqueStrings(pool.external_sources, signal.sources),
+    }));
+  });
+  const pools = mergePoolCandidateMaps([], resolved.flat());
+
+  if (pools.length > 0) {
+    await refreshExternalSourcePools(pools, timeframe);
+    log("screening", `External screening sources merged: signals=${uniqueSignals.length}, meteora_pools=${pools.length}`);
+  }
+
+  return {
+    pools,
+    stats: {
+      external_signals: uniqueSignals.length,
+      external_pools: pools.length,
+    },
+  };
 }
 
 async function enrichDiscordSignalLaunchpads(rawPools) {
@@ -307,6 +999,85 @@ async function findRivalPool(mint) {
   return pools.find((pool) => pool?.token_x?.address === mint || pool?.token_y?.address === mint) || null;
 }
 
+function normalizePct(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  return n > 0 && n <= 1 ? n * 100 : n;
+}
+
+async function fetchTokenAuditConcentration(mint) {
+  if (!mint) return null;
+  const res = await fetch(`${DATAPI_JUP}/assets/search?query=${encodeURIComponent(mint)}`);
+  if (!res.ok) throw new Error(`assets/search ${res.status}`);
+  const data = await res.json();
+  const token = (Array.isArray(data) ? data : [data]).find((item) => item?.id === mint) || data?.[0] || null;
+  if (!token) return null;
+  return {
+    top10Pct: normalizePct(token?.audit?.topHoldersPercentage),
+    botHoldersPct: normalizePct(token?.audit?.botHoldersPercentage),
+    holders: numeric(token?.holderCount),
+    organicScore: numeric(token?.organicScore),
+  };
+}
+
+async function applyTokenAuditConcentrationGuard(eligible, filteredOut, stats) {
+  const maxTop10Pct = numeric(config.screening.maxTop10Pct);
+  const maxBotHoldersPct = numeric(config.screening.maxBotHoldersPct);
+  const strictMissing = Boolean(config.screening.migratedPumpfunMode);
+  if (
+    (maxTop10Pct == null || maxTop10Pct <= 0) &&
+    (maxBotHoldersPct == null || maxBotHoldersPct <= 0)
+  ) {
+    return eligible;
+  }
+
+  const results = await mapLimit(eligible, 3, async (pool) => {
+    const mint = pool.base?.mint;
+    try {
+      const audit = await fetchTokenAuditConcentration(mint);
+      pool.token_audit = {
+        ...(pool.token_audit || {}),
+        top10_pct: audit?.top10Pct ?? null,
+        bot_holders_pct: audit?.botHoldersPct ?? null,
+      };
+      if (audit?.holders != null && pool.holders == null) pool.holders = audit.holders;
+      if (audit?.organicScore != null && pool.organic_score == null) pool.organic_score = Math.round(audit.organicScore);
+
+      if (maxTop10Pct != null && maxTop10Pct > 0) {
+        if (audit?.top10Pct == null) {
+          if (strictMissing) return { pool, pass: false, reason: "top10 concentration unavailable for migrated Pump.fun mode" };
+        } else if (audit.top10Pct > maxTop10Pct) {
+          return { pool, pass: false, reason: `top10 concentration ${audit.top10Pct.toFixed(2)}% above maxTop10Pct ${maxTop10Pct}%` };
+        }
+      }
+
+      if (maxBotHoldersPct != null && maxBotHoldersPct > 0) {
+        if (audit?.botHoldersPct != null && audit.botHoldersPct > maxBotHoldersPct) {
+          return { pool, pass: false, reason: `bot holders ${audit.botHoldersPct.toFixed(2)}% above maxBotHoldersPct ${maxBotHoldersPct}%` };
+        }
+      }
+
+      return { pool, pass: true };
+    } catch (error) {
+      if (strictMissing) return { pool, pass: false, reason: `token audit unavailable: ${error.message}` };
+      log("screening_warn", `Token audit concentration unavailable for ${mint?.slice(0, 8) || "unknown"}: ${error.message}`);
+      return { pool, pass: true };
+    }
+  });
+
+  const passed = [];
+  for (const result of results) {
+    if (result.pass) {
+      passed.push(result.pool);
+      continue;
+    }
+    pushFilteredReason(filteredOut, result.pool, result.reason);
+    log("screening", `Token audit filtered ${result.pool.name || result.pool.pool}: ${result.reason}`);
+    incrementCounter(stats, "concentration_rejected");
+  }
+  return passed;
+}
+
 async function enrichPvpRisk(pools) {
   const shortlist = [...pools]
     .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
@@ -363,7 +1134,7 @@ async function enrichPvpRisk(pools) {
  * can be 0 even if the pool is active right now. We overwrite with fresh data from the
  * pool discovery API so filtering uses current numbers, not stale ones.
  */
-async function refreshDiscordOnlyPools(pools, timeframe) {
+async function refreshPoolsWithLiveData(pools, timeframe, label) {
   if (!pools.length) return;
   const FIELDS = ["volume", "fee", "active_tvl", "tvl", "volatility", "fee_active_tvl_ratio"];
   const results = await Promise.allSettled(
@@ -379,7 +1150,7 @@ async function refreshDiscordOnlyPools(pools, timeframe) {
       const val = numeric(fresh[field]);
       if (val != null) pool[field] = val;
     }
-    log("screening", `Discord signal refreshed live data: ${pool.name || pool.pool_address} — vol=${pool.volume?.toFixed(0)} fee=${pool.fee?.toFixed(2)}`);
+    log("screening", `${label} refreshed live data: ${pool.name || pool.pool_address} - vol=${pool.volume?.toFixed(0)} fee=${pool.fee?.toFixed(2)}`);
   }
 }
 
@@ -391,6 +1162,7 @@ export async function discoverPools({
   page_size = 50,
 } = {}) {
   const s = config.screening;
+  logScreeningFilterSnapshot(s);
   const filters = [
     "base_token_has_critical_warnings=false",
     "quote_token_has_critical_warnings=false",
@@ -410,6 +1182,13 @@ export async function discoverPools({
     `quote_token_organic_score>=${s.minQuoteOrganic}`,
     s.minTokenAgeHours != null ? `base_token_created_at<=${Date.now() - s.minTokenAgeHours * 3_600_000}` : null,
     s.maxTokenAgeHours != null ? `base_token_created_at>=${Date.now() - s.maxTokenAgeHours * 3_600_000}` : null,
+    s.migratedPumpfunMode ? "base_token_launchpad=[pump.fun]" : null,
+    s.migratedPumpfunMode && s.migratedPumpfunMaxMigrationAgeHours != null
+      ? `pool_created_at>=${Date.now() - Number(s.migratedPumpfunMaxMigrationAgeHours) * 3_600_000}`
+      : null,
+    s.migratedPumpfunMode && s.migratedPumpfunMinMigrationAgeMinutes != null && Number(s.migratedPumpfunMinMigrationAgeMinutes) > 0
+      ? `pool_created_at<=${Date.now() - Number(s.migratedPumpfunMinMigrationAgeMinutes) * 60_000}`
+      : null,
     Array.isArray(s.allowedLaunchpads) && s.allowedLaunchpads.length > 0
       ? `base_token_launchpad=[${s.allowedLaunchpads.join(",")}]`
       : null,
@@ -423,12 +1202,39 @@ export async function discoverPools({
   });
 
   let rawPools = Array.isArray(data.data) ? data.data : [];
+  const stats = {
+    api_total: Number.isFinite(Number(data.total)) ? Number(data.total) : rawPools.length,
+    api_returned: rawPools.length,
+    tokens_returned: countUniqueBaseMints(rawPools),
+    external_signals: 0,
+    external_pools: 0,
+    discord_signals: 0,
+    discovery_rejected: 0,
+    discovery_passed: 0,
+    blacklist_rejected: 0,
+  };
+
+  const externalSourceMode = config.screeningSources?.externalSourceMode || "merge";
+  if (externalSourceMode !== "off") {
+    const external = await fetchExternalSourcePools(s.timeframe).catch((error) => {
+      log("screening", `External screening source fetch failed: ${error.message}`);
+      return { pools: [], stats: { external_signals: 0, external_pools: 0 } };
+    });
+    stats.external_signals = external.stats.external_signals || 0;
+    stats.external_pools = external.stats.external_pools || 0;
+    if (externalSourceMode === "only") {
+      rawPools = external.pools;
+    } else if (external.pools.length > 0) {
+      rawPools = mergePoolCandidateMaps(rawPools, external.pools);
+    }
+  }
 
   if (config.screening.useDiscordSignals) {
     const signalCandidates = await fetchDiscordSignalCandidates().catch((error) => {
       log("screening", `Discord signal fetch failed: ${error.message}`);
       return [];
     });
+    stats.discord_signals = signalCandidates.length;
     const signalPools = signalCandidates
       .map((candidate) => {
         const discoveryPool = candidate.discovery_pool;
@@ -482,10 +1288,16 @@ export async function discoverPools({
   const thresholdedRawPools = rawPools.filter((pool) => {
     const reason = getRawPoolScreeningRejectReason(pool, s);
     if (!reason) return true;
+    incrementCounter(stats, "discovery_rejected");
     filteredExamples.push({ name: pool.name || pool.pool_address || "unknown pool", reason });
     if (pool.discord_signal) log("screening", `Discord signal filtered: ${pool.name || pool.pool_address} — ${reason}`);
+    if (pool.external_signal) {
+      log("screening", `External source filtered: ${pool.name || pool.pool_address} (${(pool.external_sources || []).join(",")}) - ${reason}`);
+    }
     return false;
   });
+
+  stats.discovery_passed = thresholdedRawPools.length;
 
   const condensed = thresholdedRawPools.map(condensePool);
 
@@ -503,6 +1315,7 @@ export async function discoverPools({
   });
 
   const filtered = condensed.length - pools.length;
+  stats.blacklist_rejected += filtered;
   if (filtered > 0) log("blacklist", `Filtered ${filtered} pool(s) with blacklisted tokens/devs`);
 
   // If pool discovery didn't supply dev field, batch-fetch from Jupiter for any pools
@@ -526,6 +1339,7 @@ export async function discoverPools({
       for (const r of devResults) {
         if (r.status === "fulfilled") devMap[r.value.pool] = r.value.dev;
       }
+      const beforeDevFetchFilter = pools.length;
       pools = pools.filter((p) => {
         const dev = devMap[p.pool];
         if (dev) p.dev = dev; // enrich in-place
@@ -535,6 +1349,7 @@ export async function discoverPools({
         }
         return true;
       });
+      stats.blacklist_rejected += beforeDevFetchFilter - pools.length;
     }
   }
 
@@ -542,6 +1357,11 @@ export async function discoverPools({
     total: data.total,
     pools,
     filtered_examples: filteredExamples,
+    screening_stats: {
+      ...stats,
+      candidates_after_discovery: pools.length,
+      tokens_after_discovery: countUniqueBaseMints(pools),
+    },
   };
 }
 
@@ -584,6 +1404,201 @@ function normalizeAuthority(value) {
   return String(value).trim();
 }
 
+function normalizeExtensionName(extension) {
+  return String(
+    extension?.extension ||
+    extension?.extensionType ||
+    extension?.type ||
+    extension?.name ||
+    "",
+  ).trim();
+}
+
+function extensionPayload(extension) {
+  if (!extension || typeof extension !== "object") return {};
+  return extension.state || extension.value || extension;
+}
+
+function numericExtensionValue(...values) {
+  for (const value of values) {
+    if (value == null) continue;
+    const n = Number(value);
+    if (Number.isFinite(n)) return n;
+  }
+  return 0;
+}
+
+function isFrozenDefaultState(payload) {
+  const state = String(
+    payload?.state ||
+    payload?.defaultAccountState ||
+    payload?.accountState ||
+    payload?.defaultState ||
+    "",
+  ).toLowerCase();
+  return state.includes("frozen") || state === "1";
+}
+
+function getTransferFeeBasisPoints(payload) {
+  const cfg = payload?.transferFeeConfig || payload;
+  return Math.max(
+    numericExtensionValue(
+      cfg?.newerTransferFee?.transferFeeBasisPoints,
+      cfg?.newerTransferFee?.basisPoints,
+      cfg?.newerTransferFee?.feeBasisPoints,
+    ),
+    numericExtensionValue(
+      cfg?.olderTransferFee?.transferFeeBasisPoints,
+      cfg?.olderTransferFee?.basisPoints,
+      cfg?.olderTransferFee?.feeBasisPoints,
+    ),
+    numericExtensionValue(
+      cfg?.transferFeeBasisPoints,
+      cfg?.basisPoints,
+      cfg?.feeBasisPoints,
+    ),
+  );
+}
+
+function getTransferFeeMaximumFee(payload) {
+  const cfg = payload?.transferFeeConfig || payload;
+  return Math.max(
+    numericExtensionValue(
+      cfg?.newerTransferFee?.maximumFee,
+      cfg?.newerTransferFee?.maxFee,
+    ),
+    numericExtensionValue(
+      cfg?.olderTransferFee?.maximumFee,
+      cfg?.olderTransferFee?.maxFee,
+    ),
+    numericExtensionValue(
+      cfg?.maximumFee,
+      cfg?.maxFee,
+    ),
+  );
+}
+
+function hasActivePermanentDelegate(payload) {
+  return normalizeAuthority(
+    payload?.delegate ||
+    payload?.permanentDelegate ||
+    payload?.authority,
+  ) !== null;
+}
+
+async function refreshDiscordOnlyPools(pools, timeframe) {
+  return refreshPoolsWithLiveData(pools, timeframe, "Discord signal");
+}
+
+async function refreshExternalSourcePools(pools, timeframe) {
+  return refreshPoolsWithLiveData(pools, timeframe, "External source");
+}
+
+/**
+ * Token-2022 is compatible with Meteora DLMM, so the right screening posture is
+ * extension-aware instead of a blanket reject. We reject extensions that can
+ * block exits, skim transfers, or route transfers through arbitrary programs.
+ */
+function validateTokenExtensions(tokenInfo = {}) {
+  const extensions = Array.isArray(tokenInfo.extensions) ? tokenInfo.extensions : [];
+  const safeExtensions = [];
+  const flaggedExtensions = [];
+
+  for (const extension of extensions) {
+    const name = normalizeExtensionName(extension);
+    if (!name) continue;
+    const normalizedName = name.toLowerCase().replace(/[\s_-]/g, "");
+    const payload = extensionPayload(extension);
+
+    if (normalizedName === "permanentdelegate") {
+      if (hasActivePermanentDelegate(payload)) {
+        return {
+          safe: false,
+          reason: "Permanent Delegate detected",
+          safeExtensions,
+          flaggedExtensions,
+        };
+      }
+      safeExtensions.push(`${name} (inactive)`);
+      continue;
+    }
+
+    if (normalizedName === "transferfeeconfig" || normalizedName === "transferfee") {
+      const feeBps = getTransferFeeBasisPoints(payload);
+      const maximumFee = getTransferFeeMaximumFee(payload);
+      if (feeBps > 0 || maximumFee > 0) {
+        return {
+          safe: false,
+          reason: "Transfer Fee >0 detected",
+          safeExtensions,
+          flaggedExtensions,
+        };
+      }
+      safeExtensions.push(`${name} (0 bps)`);
+      continue;
+    }
+
+    if (normalizedName === "transferhook" || normalizedName === "transferhookprogram") {
+      return {
+        safe: false,
+        reason: "Transfer Hook detected",
+        safeExtensions,
+        flaggedExtensions,
+      };
+    }
+
+    if (normalizedName === "nontransferable") {
+      return {
+        safe: false,
+        reason: "Non-transferable detected",
+        safeExtensions,
+        flaggedExtensions,
+      };
+    }
+
+    if (normalizedName === "defaultaccountstate") {
+      if (isFrozenDefaultState(payload)) {
+        return {
+          safe: false,
+          reason: "Default Account State frozen",
+          safeExtensions,
+          flaggedExtensions,
+        };
+      }
+      safeExtensions.push(`${name} (not frozen)`);
+      continue;
+    }
+
+    if (normalizedName.includes("confidentialtransfer")) {
+      flaggedExtensions.push(name);
+      continue;
+    }
+
+    if (
+      normalizedName.includes("hook") ||
+      normalizedName.includes("delegate") ||
+      normalizedName.includes("freeze") ||
+      normalizedName.includes("lock")
+    ) {
+      return {
+        safe: false,
+        reason: `dangerous/hidden extension detected (${name})`,
+        safeExtensions,
+        flaggedExtensions,
+      };
+    }
+
+    safeExtensions.push(name);
+  }
+
+  return {
+    safe: true,
+    reason: null,
+    safeExtensions,
+    flaggedExtensions,
+  };
+}
+
 /**
  * Concurrency-limited parallel map.
  * Processes items in batches of `limit` to avoid rate-limiting RPC/API calls.
@@ -606,8 +1621,8 @@ async function mapLimit(items, limit, fn) {
  * Production-hardened token safety checker.
  *
  * 1. Query Rugcheck API for enrichment (score, risks, LP locks)
- * 2. Query Solana RPC for authoritative authority check
- * 3. Fail-closed: if either check fails, the token is rejected
+ * 2. Query Solana RPC for authoritative authority + Token-2022 extension checks
+ * 3. Fail-closed when RPC authority verification fails
  *
  * Returns an object with:
  * - freezeAuthority: string | null (null = safe)
@@ -616,7 +1631,9 @@ async function mapLimit(items, limit, fn) {
  * - hasRugcheckData: boolean
  * - rugcheckScore: number | null
  * - dangerousRisks: string[] (matched risk keywords)
- * - tokenProgram: string ("spl-token" or detected program)
+ * - tokenProgram: string ("spl-token", "spl-token-2022", or detected program)
+ * - tokenExtensions: string[] safe Token-2022 extensions seen on the mint
+ * - flaggedExtensions: string[] non-blocking Token-2022 extensions to surface to the agent
  * - rejectReason: string | null (non-null = should be rejected)
  */
 async function checkRugcheckAndRPC(mintAddress) {
@@ -634,6 +1651,8 @@ async function checkRugcheckAndRPC(mintAddress) {
   let rugcheckScore = null;
   let dangerousRisks = [];
   let tokenProgram = "unknown";
+  let tokenExtensions = [];
+  let flaggedExtensions = [];
   let rejectReason = null;
 
   // ─── Step 1: Rugcheck API (enrichment, non-authoritative) ────
@@ -710,7 +1729,26 @@ async function checkRugcheckAndRPC(mintAddress) {
       rejectReason = `RPC returned unparseable data for mint ${mintAddress.slice(0, 8)}`;
     } else if (data.program === "spl-token-2022" || data.parsed?.info?.programId === TOKEN_2022_PROGRAM_ID) {
       tokenProgram = "spl-token-2022";
-      rejectReason = `unsupported token program: Token-2022 (may have freeze/transfer hook extensions)`;
+      if (data.parsed?.type !== "mint") {
+        rejectReason = `unexpected Token-2022 account type: ${data.parsed?.type || "unknown"}`;
+      } else {
+        const info = data.parsed.info;
+        freezeAuthority = normalizeAuthority(info.freezeAuthority);
+        mintAuthority = normalizeAuthority(info.mintAuthority);
+        const extensionCheck = validateTokenExtensions(info);
+        tokenExtensions = extensionCheck.safeExtensions;
+        flaggedExtensions = extensionCheck.flaggedExtensions;
+
+        if (!extensionCheck.safe) {
+          rejectReason = `Token-2022 rejected: ${extensionCheck.reason}`;
+          log("screening", `Token-2022 rejected: ${extensionCheck.reason}`);
+        } else {
+          const extensionLabel = tokenExtensions.length > 0 ? tokenExtensions.join(", ") : "no extensions";
+          const flagLabel = flaggedExtensions.length > 0 ? `; flagged=${flaggedExtensions.join(", ")}` : "";
+          log("screening", `Token-2022 detected with safe extensions (${extensionLabel}) -> Accepted${flagLabel}`);
+        }
+        log("screening", `RPC verified ${mintAddress.slice(0, 8)}: freeze=${freezeAuthority}, mint=${mintAuthority}, program=${tokenProgram}`);
+      }
     } else if (data.program === "spl-token" && data.parsed?.type === "mint") {
       tokenProgram = "spl-token";
       const info = data.parsed.info;
@@ -759,6 +1797,8 @@ async function checkRugcheckAndRPC(mintAddress) {
     rugcheckScore,
     dangerousRisks,
     tokenProgram,
+    tokenExtensions,
+    flaggedExtensions,
     rejectReason,
   };
 
@@ -778,6 +1818,44 @@ export async function getTopCandidates({ limit = 10 } = {}) {
   const { pools } = discovery;
   const filteredOut = Array.isArray(discovery.filtered_examples) ? [...discovery.filtered_examples] : [];
 
+  if (pools.length === 0) {
+    const stats = {
+      ...(discovery.screening_stats || {}),
+      discovery_input: 0,
+      bot_basic_rejected: 0,
+      bot_basic_passed: 0,
+      shortlist_trimmed: 0,
+      pvp_rejected: 0,
+      dev_rejected: 0,
+      indicator_rejected: 0,
+      quote_rejected: 0,
+      concentration_rejected: 0,
+      safety_rejected: 0,
+      rebound_triggered: 0,
+      rebound_rejected: 0,
+      final_candidates: 0,
+      final_tokens: 0,
+    };
+    log("screening_summary", `Scan funnel | ${formatScanStats(stats)} | final_tokens=0`);
+    try {
+      auditScreeningResult({
+        source: "getTopCandidates",
+        stats,
+        candidates: [],
+        filteredExamples: filteredOut,
+      });
+    } catch (error) {
+      log("audit_warn", `Screening audit failed: ${error.message}`);
+    }
+    return {
+      candidates: [],
+      total_eligible: 0,
+      total_screened: 0,
+      filtered_examples: filteredOut.slice(0, 3),
+      screening_stats: stats,
+    };
+  }
+
   // Exclude pools where the wallet already has an open position
   const { getMyPositions } = await import("./dlmm.js");
   const { positions } = await getMyPositions();
@@ -786,8 +1864,24 @@ export async function getTopCandidates({ limit = 10 } = {}) {
   const minTvl = Number(config.screening.minTvl ?? 0);
   const maxTvl = config.screening.maxTvl == null ? null : Number(config.screening.maxTvl);
   const minFeeActiveTvlRatio = Number(config.screening.minFeeActiveTvlRatio ?? 0);
+  const stats = {
+    ...(discovery.screening_stats || {}),
+    discovery_input: pools.length,
+    bot_basic_rejected: 0,
+    bot_basic_passed: 0,
+    shortlist_trimmed: 0,
+    pvp_rejected: 0,
+    dev_rejected: 0,
+    indicator_rejected: 0,
+    quote_rejected: 0,
+    concentration_rejected: 0,
+    safety_rejected: 0,
+    rebound_triggered: 0,
+    rebound_rejected: 0,
+    final_candidates: 0,
+  };
 
-  const eligible = pools
+  const preSortedEligible = pools
     .filter((p) => {
       const tvl = Number(p.tvl ?? p.active_tvl ?? 0);
       if (Number.isFinite(minTvl) && minTvl > 0 && tvl < minTvl) {
@@ -827,8 +1921,29 @@ export async function getTopCandidates({ limit = 10 } = {}) {
       }
       return true;
     })
-    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a))
-    .slice(0, limit);
+    .sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+  stats.bot_basic_rejected = pools.length - preSortedEligible.length;
+  stats.bot_basic_passed = preSortedEligible.length;
+  stats.shortlist_trimmed = Math.max(0, preSortedEligible.length - limit);
+
+  const eligible = preSortedEligible.slice(0, limit);
+
+  await enrichReboundTimeframes(eligible);
+  if (config.specialModes?.rebound?.enabled && eligible.length > 0) {
+    for (const pool of eligible) {
+      const reboundSignal = shouldTriggerReboundMode(pool);
+      pool.rebound_signal = reboundSignal;
+      if (reboundSignal.triggered) {
+        pool.special_mode = "rebound";
+        pool.rebound_deploy_hint = reboundSignal.deployHint;
+        stats.rebound_triggered += 1;
+        log("rebound", `TRIGGER ${pool.name || pool.pool}: ${reboundSignal.reason}`);
+      } else {
+        stats.rebound_rejected += 1;
+        log("rebound", `No trigger ${pool.name || pool.pool}: ${reboundSignal.reason}`);
+      }
+    }
+  }
 
   if (config.screening.avoidPvpSymbols && eligible.length > 0) {
     await enrichPvpRisk(eligible);
@@ -838,7 +1953,9 @@ export async function getTopCandidates({ limit = 10 } = {}) {
       pvpRemoved.forEach((p) => pushFilteredReason(filteredOut, p, "PVP hard filter"));
       eligible.splice(0, eligible.length, ...eligible.filter((p) => !p.is_pvp));
       if (eligible.length < before) {
-        log("screening", `PVP hard filter removed ${before - eligible.length} pool(s)`);
+        const rejected = before - eligible.length;
+        stats.pvp_rejected += rejected;
+        log("screening", `PVP hard filter removed ${rejected} pool(s)`);
       }
     }
   }
@@ -855,7 +1972,11 @@ export async function getTopCandidates({ limit = 10 } = {}) {
       return true;
     });
     eligible.splice(0, eligible.length, ...filtered);
-    if (eligible.length < before) log("dev_blocklist", `Filtered ${before - eligible.length} pool(s) via dev blocklist`);
+    if (eligible.length < before) {
+      const rejected = before - eligible.length;
+      stats.dev_rejected += rejected;
+      log("dev_blocklist", `Filtered ${rejected} pool(s) via dev blocklist`);
+    }
   }
 
   if (config.indicators.enabled && eligible.length > 0) {
@@ -893,7 +2014,9 @@ export async function getTopCandidates({ limit = 10 } = {}) {
     });
     eligible.splice(0, eligible.length, ...confirmedEligible);
     if (eligible.length < before) {
-      log("screening", `Indicator confirmation removed ${before - eligible.length} candidate(s)`);
+      const rejected = before - eligible.length;
+      stats.indicator_rejected += rejected;
+      log("screening", `Indicator confirmation removed ${rejected} candidate(s)`);
     }
   }
 
@@ -910,11 +2033,22 @@ export async function getTopCandidates({ limit = 10 } = {}) {
     });
     eligible.splice(0, eligible.length, ...quoteFiltered);
     if (eligible.length < before) {
-      log("screening", `Quote mint whitelist removed ${before - eligible.length} candidate(s)`);
+      const rejected = before - eligible.length;
+      stats.quote_rejected += rejected;
+      log("screening", `Quote mint whitelist removed ${rejected} candidate(s)`);
     }
   }
 
   // ─── Empty Mint Reject + Rugcheck/RPC Safety (Concurrent) ──
+  if (eligible.length > 0) {
+    const before = eligible.length;
+    const concentrationEligible = await applyTokenAuditConcentrationGuard(eligible, filteredOut, stats);
+    eligible.splice(0, eligible.length, ...concentrationEligible);
+    if (eligible.length < before) {
+      log("screening", `Token concentration guard removed ${before - eligible.length} candidate(s)`);
+    }
+  }
+
   if (eligible.length > 0) {
     const before = eligible.length;
 
@@ -937,6 +2071,8 @@ export async function getTopCandidates({ limit = 10 } = {}) {
           rugcheckScore: check.rugcheckScore,
           lpLockedPct: check.lpLockedPct,
           tokenProgram: check.tokenProgram,
+          tokenExtensions: check.tokenExtensions || [],
+          flaggedExtensions: check.flaggedExtensions || [],
           lowLpLocked: check.hasRugcheckData && check.lpLockedPct < 80,
           rugcheckUnreachable: !check.hasRugcheckData,
         };
@@ -962,14 +2098,32 @@ export async function getTopCandidates({ limit = 10 } = {}) {
 
     eligible.splice(0, eligible.length, ...verifiedEligible);
     if (eligible.length < before) {
-      log("screening", `Rugcheck/RPC safety filters removed ${before - eligible.length} candidate(s)`);
+      const rejected = before - eligible.length;
+      stats.safety_rejected += rejected;
+      log("screening", `Rugcheck/RPC safety filters removed ${rejected} candidate(s)`);
     }
+  }
+
+  stats.final_candidates = eligible.length;
+  stats.final_tokens = countUniqueBaseMints(eligible);
+  log("screening_summary", `Scan funnel | ${formatScanStats(stats)} | final_tokens=${stats.final_tokens}`);
+  try {
+    auditScreeningResult({
+      source: "getTopCandidates",
+      stats,
+      candidates: eligible,
+      filteredExamples: filteredOut,
+    });
+  } catch (error) {
+    log("audit_warn", `Screening audit failed: ${error.message}`);
   }
 
   return {
     candidates: eligible,
+    total_eligible: eligible.length,
     total_screened: pools.length,
     filtered_examples: filteredOut.slice(0, 3),
+    screening_stats: stats,
   };
 }
 
@@ -993,6 +2147,7 @@ export async function getPoolDetail({ pool_address, timeframe = "5m" }) {
  * Raw API returns ~100+ fields per pool. The LLM only needs ~20.
  */
 function condensePool(p) {
+  const migration = getMigrationCreatedAt(p, config.screening);
   return {
     pool: p.pool_address,
     name: p.name,
@@ -1034,6 +2189,11 @@ function condensePool(p) {
     token_age_hours: p.token_x?.created_at
       ? Math.floor((Date.now() - p.token_x.created_at) / 3_600_000)
       : null,
+    migration_age_hours: migration.createdAt != null
+      ? fix((Date.now() - migration.createdAt) / 3_600_000, 2)
+      : null,
+    migration_age_source: migration.source,
+    migration_age_confidence: migration.confidence,
     dev: p.token_x?.dev || null,
     launchpad: getPoolLaunchpad(p),
 
@@ -1045,6 +2205,10 @@ function condensePool(p) {
     discord_signal_count: p.discord_signal_count || 0,
     discord_signal_seen_count: p.discord_signal_seen_count || 0,
     discord_signal_last_seen_at: p.discord_signal_last_seen_at || null,
+    external_signal: Boolean(p.external_signal),
+    external_sources: Array.isArray(p.external_sources) ? p.external_sources : [],
+    external_source_rank: p.external_source_rank || null,
+    external_source_score: p.external_source_score || 0,
 
     // Price action
     price: p.pool_price,

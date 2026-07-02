@@ -13,6 +13,7 @@ import { repoPath } from "./repo-root.js";
 
 const POOL_MEMORY_FILE = repoPath("pool-memory.json");
 const MAX_NOTE_LENGTH = 280;
+const DEFAULT_AI_ANALYSIS_CACHE_HOURS = 4;
 
 function sanitizeStoredNote(text, maxLen = MAX_NOTE_LENGTH) {
   if (text == null) return null;
@@ -78,6 +79,58 @@ function setBaseMintCooldown(db, baseMint, hours, reason) {
     }
   }
   return cooldownUntil;
+}
+
+function ensurePoolEntry(db, poolAddress, name = null) {
+  if (!db[poolAddress]) {
+    db[poolAddress] = {
+      name: name || poolAddress.slice(0, 8),
+      base_mint: null,
+      deploys: [],
+      total_deploys: 0,
+      avg_pnl_pct: 0,
+      win_rate: 0,
+      adjusted_win_rate: 0,
+      adjusted_win_rate_sample_count: 0,
+      last_deployed_at: null,
+      last_outcome: null,
+      notes: [],
+    };
+  }
+  return db[poolAddress];
+}
+
+function poolMetricSnapshot(pool = {}) {
+  return {
+    fee_active_tvl_ratio: Number(pool.fee_active_tvl_ratio ?? pool.fee_tvl_ratio ?? NaN),
+    volume_window: Number(pool.volume_window ?? pool.volume_24h ?? NaN),
+    tvl: Number(pool.tvl ?? pool.active_tvl ?? NaN),
+    organic_score: Number(pool.organic_score ?? NaN),
+    volatility: Number(pool.volatility ?? NaN),
+  };
+}
+
+function pctDelta(oldValue, newValue) {
+  if (!Number.isFinite(oldValue) || !Number.isFinite(newValue)) return 0;
+  if (oldValue === 0) return newValue === 0 ? 0 : Infinity;
+  return Math.abs((newValue - oldValue) / oldValue);
+}
+
+function hasMaterialMetricChange(previous = {}, current = {}) {
+  const prev = previous.metrics || {};
+  const feeDelta = Math.abs(Number(current.fee_active_tvl_ratio) - Number(prev.fee_active_tvl_ratio));
+  const volumeDelta = pctDelta(Number(prev.volume_window), Number(current.volume_window));
+  const tvlDelta = pctDelta(Number(prev.tvl), Number(current.tvl));
+  const organicDelta = Math.abs(Number(current.organic_score) - Number(prev.organic_score));
+  const volatilityDelta = Math.abs(Number(current.volatility) - Number(prev.volatility));
+
+  return (
+    (Number.isFinite(feeDelta) && feeDelta >= 0.03) ||
+    volumeDelta >= 0.75 ||
+    tvlDelta >= 0.5 ||
+    (Number.isFinite(organicDelta) && organicDelta >= 12) ||
+    (Number.isFinite(volatilityDelta) && volatilityDelta >= 1.5)
+  );
 }
 
 // ─── Write ─────────────────────────────────────────────────────
@@ -375,6 +428,58 @@ export function recallForPool(poolAddress) {
   }
 
   return lines.length > 0 ? lines.join("\n") : null;
+}
+
+export function getRecentPoolAiAnalysis(poolAddress, { pool = null, maxAgeHours = DEFAULT_AI_ANALYSIS_CACHE_HOURS } = {}) {
+  if (!poolAddress) return null;
+  const db = load();
+  const entry = db[poolAddress];
+  const analysis = entry?.ai_analysis;
+  if (!analysis?.analyzed_at) return null;
+
+  const analyzedAt = new Date(analysis.analyzed_at).getTime();
+  if (!Number.isFinite(analyzedAt)) return null;
+  const ageMs = Date.now() - analyzedAt;
+  const maxAgeMs = Math.max(0.1, Number(maxAgeHours || DEFAULT_AI_ANALYSIS_CACHE_HOURS)) * 60 * 60 * 1000;
+  if (ageMs > maxAgeMs) return null;
+
+  const currentMetrics = pool ? poolMetricSnapshot(pool) : null;
+  if (currentMetrics && hasMaterialMetricChange(analysis, currentMetrics)) {
+    return null;
+  }
+
+  return {
+    ...analysis,
+    age_minutes: Math.max(0, Math.floor(ageMs / 60000)),
+    cache_valid_until: new Date(analyzedAt + maxAgeMs).toISOString(),
+  };
+}
+
+export function recordPoolAiAnalysis(poolAddress, {
+  pool_name = null,
+  pool = null,
+  decision = "analyzed",
+  reason = null,
+  summary = null,
+  model = null,
+  maxAgeHours = DEFAULT_AI_ANALYSIS_CACHE_HOURS,
+} = {}) {
+  if (!poolAddress) return null;
+  const db = load();
+  const entry = ensurePoolEntry(db, poolAddress, pool_name);
+  if (pool_name) entry.name = pool_name;
+  entry.ai_analysis = {
+    analyzed_at: new Date().toISOString(),
+    decision,
+    reason: sanitizeStoredNote(reason, 420),
+    summary: sanitizeStoredNote(summary, 700),
+    model: sanitizeStoredNote(model, 80),
+    ttl_hours: Math.max(0.1, Number(maxAgeHours || DEFAULT_AI_ANALYSIS_CACHE_HOURS)),
+    metrics: poolMetricSnapshot(pool || {}),
+  };
+  save(db);
+  log("pool-memory", `AI analysis cached for ${entry.name} (${poolAddress.slice(0, 8)}) decision=${decision}`);
+  return entry.ai_analysis;
 }
 
 /**

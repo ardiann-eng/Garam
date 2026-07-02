@@ -42,8 +42,10 @@ if (u.dryRun !== undefined) process.env.DRY_RUN ||= String(u.dryRun);
 if (u.publicApiKey) process.env.PUBLIC_API_KEY ||= u.publicApiKey;
 if (u.agentMeridianApiUrl) process.env.AGENT_MERIDIAN_API_URL ||= u.agentMeridianApiUrl;
 if (u.telegramChatId) process.env.TELEGRAM_CHAT_ID ||= String(u.telegramChatId);
+if (u.birdeyeApiKey) process.env.BIRDEYE_API_KEY ||= u.birdeyeApiKey;
 
 const indicatorUserConfig = u.chartIndicators ?? {};
+const exitLogicUserConfig = u.exitLogic ?? {};
 
 // Optional standalone GMGN config file (mirrors user-config layering)
 const GMGN_CONFIG_PATH = repoPath("gmgn-config.json");
@@ -68,6 +70,29 @@ export const config = {
   risk: {
     maxPositions:    u.maxPositions    ?? 3,
     maxDeployAmount: u.maxDeployAmount ?? 50,
+    dailyLossGuardEnabled: u.dailyLossGuardEnabled ?? false,
+    dailyLossLimitPct: Number(u.dailyLossLimitPct ?? 15),
+    dailyLossGuardLookbackHours: Number(u.dailyLossGuardLookbackHours ?? 24),
+    dailyLossGuardMinClosedPositions: Number(u.dailyLossGuardMinClosedPositions ?? 2),
+  },
+
+  exitLogic: {
+    rsiMacd: {
+      enabled: exitLogicUserConfig.rsiMacd?.enabled ?? false,
+      rsiThreshold: Number(exitLogicUserConfig.rsiMacd?.rsiThreshold ?? 70),
+      useMacd: exitLogicUserConfig.rsiMacd?.useMacd ?? true,
+      minPnlPct: Number(exitLogicUserConfig.rsiMacd?.minPnlPct ?? 0),
+      requirePriorDrawdown: exitLogicUserConfig.rsiMacd?.requirePriorDrawdown ?? false,
+      minPriorDrawdownPct: Number(exitLogicUserConfig.rsiMacd?.minPriorDrawdownPct ?? -5),
+      minAgeMinutes: Number(exitLogicUserConfig.rsiMacd?.minAgeMinutes ?? 0),
+    },
+    safetyExit: {
+      enabled: exitLogicUserConfig.safetyExit?.enabled ?? false,
+      maxDrawdownTriggerPct: Number(exitLogicUserConfig.safetyExit?.maxDrawdownTriggerPct ?? -8),
+      newTakeProfitPct: Number(exitLogicUserConfig.safetyExit?.newTakeProfitPct ?? 0),
+      conservativeModeOnly: exitLogicUserConfig.safetyExit?.conservativeModeOnly ?? true,
+      conservativeMode: exitLogicUserConfig.safetyExit?.conservativeMode ?? /^(safe|conservative)/i.test(String(u.preset || "")),
+    },
   },
 
   // ─── Pool Screening Thresholds ───────────
@@ -97,6 +122,33 @@ export const config = {
     blockedLaunchpads:  u.blockedLaunchpads  ?? [],  // e.g. ["letsbonk.fun", "pump.fun"]
     minTokenAgeHours:   u.minTokenAgeHours   ?? null, // null = no minimum
     maxTokenAgeHours:   u.maxTokenAgeHours   ?? null, // null = no maximum
+    migratedPumpfunMode: u.migratedPumpfunMode ?? false,
+    migratedPumpfunMaxMigrationAgeHours: u.migratedPumpfunMaxMigrationAgeHours ?? null,
+    migratedPumpfunMinMigrationAgeMinutes: u.migratedPumpfunMinMigrationAgeMinutes ?? 30,
+    migratedPumpfunUseTokenAgeFallback: u.migratedPumpfunUseTokenAgeFallback ?? false,
+  },
+
+  telegramNotifications: {
+    quietMode: u.telegramQuietMode ?? true,
+    notifyScreeningStart: u.telegramNotifyScreeningStart ?? false,
+    notifyManagementStart: u.telegramNotifyManagementStart ?? false,
+    notifyNoCandidate: u.telegramNotifyNoCandidate ?? false,
+    notifyNoPositionManagement: u.telegramNotifyNoPositionManagement ?? false,
+    notifyAiSkipped: u.telegramNotifyAiSkipped ?? false,
+    duplicateCooldownMin: Number(u.telegramDuplicateCooldownMin ?? 90),
+    noCandidateDigestEvery: Number(u.telegramNoCandidateDigestEvery ?? 5),
+    compactNoDeploy: u.telegramCompactNoDeploy ?? true,
+  },
+
+  screeningSources: {
+    externalSourceMode: u.externalSourceMode ?? "merge", // merge | only | off
+    externalResolveLimit: Number(u.externalResolveLimit ?? 30),
+    externalPoolMinTvl: Number(u.externalPoolMinTvl ?? 5_000),
+    birdeyeTrendingEnabled: u.birdeyeTrendingEnabled ?? false,
+    birdeyeApiKey: nonEmptyString(u.birdeyeApiKey, process.env.BIRDEYE_API_KEY),
+    birdeyeTrendingLimit: Number(u.birdeyeTrendingLimit ?? 25),
+    dexscreenerBoostsEnabled: u.dexscreenerBoostsEnabled ?? true,
+    dexscreenerBoostsLimit: Number(u.dexscreenerBoostsLimit ?? 20),
   },
 
   // ─── Position Management ────────────────
@@ -116,7 +168,19 @@ export const config = {
     stopLossPct:           u.stopLossPct           ?? u.emergencyPriceDropPct ?? -50,
     takeProfitPct:         u.takeProfitPct         ?? u.takeProfitFeePct ?? 5,
     minFeePerTvl24h:       u.minFeePerTvl24h       ?? 7,
+    minHoldMinutes:        u.minHoldMinutes        ?? 0,    // block all close rules (except stop loss) before this age
+    oorProfitExtraWaitMinutes: Number(u.oorProfitExtraWaitMinutes ?? 5), // extra patience for profitable OOR-above positions
     minAgeBeforeYieldCheck: u.minAgeBeforeYieldCheck ?? 60, // minutes before low yield can trigger close
+    fastOorProfitExitEnabled: u.fastOorProfitExitEnabled ?? false,
+    fastOorProfitWaitMinutes: Number(u.fastOorProfitWaitMinutes ?? 10),
+    fastOorProfitMinPnlPct: Number(u.fastOorProfitMinPnlPct ?? 2),
+    dumpOorEmergencyEnabled: u.dumpOorEmergencyEnabled ?? false,
+    dumpOorWaitMinutes: Number(u.dumpOorWaitMinutes ?? 5),
+    dumpOorMaxLossPct: Number(u.dumpOorMaxLossPct ?? -5),
+    feeDecayExitEnabled: u.feeDecayExitEnabled ?? false,
+    feeDecayMinAgeMinutes: Number(u.feeDecayMinAgeMinutes ?? 30),
+    feeDecayDropPct: Number(u.feeDecayDropPct ?? 50),
+    feeDecayMinPeakFeePerTvl24h: Number(u.feeDecayMinPeakFeePerTvl24h ?? u.minFeePerTvl24h ?? 7),
     minSolToOpen:          u.minSolToOpen          ?? 0.55,
     deployAmountSol:       u.deployAmountSol       ?? 0.5,
     gasReserve:            u.gasReserve            ?? 0.2,
@@ -138,6 +202,60 @@ export const config = {
     defaultBinsBelow: strategyDefaultBinsBelow,
   },
 
+  // ─── Dual-Sided Mode ─────────────────────
+  // Deploys TWO positions per pool: one bid_ask (downside) + one spot (around active bin)
+  // grouped under a shared dual_group_id so management treats them as one unit.
+  // enabled: false | true | "auto"
+  //   false → always single-sided bid_ask
+  //   true  → always dual-sided
+  //   "auto"→ decides per pool: volatility < autoMaxVolatility → dual, else → single bid_ask
+  dualSided: {
+    enabled: u.dualSidedEnabled ?? false,
+    autoMaxVolatility: Number(u.dualSidedAutoMaxVolatility ?? 3),  // auto mode: dual if vol < this
+    bidAskPct: Math.max(50, Math.min(70, Number(u.dualSidedBidAskPct ?? 60))),
+    spotPct:   Math.max(30, Math.min(50, Number(u.dualSidedSpotPct ?? 40))),
+    spotBinsAbove: Number(u.dualSidedSpotBinsAbove ?? 20),
+    spotBinsBelow: Number(u.dualSidedSpotBinsBelow ?? 20),
+    spotSwapRatio: Math.max(0.2, Math.min(0.8, Number(u.dualSidedSpotSwapRatio ?? 0.5))), // % of spot SOL swapped to token X
+    paperSlippagePct: Number(u.dualSidedPaperSlippagePct ?? 1.0),  // simulated slippage for paper swaps
+  },
+
+  paper: {
+    enabled: u.paperTradingEnabled ?? true,
+    learningWeight: Number(u.paperLearningWeight ?? 0.35),
+    requiresWalletBalance: u.paperRequiresWalletBalance ?? true,
+    initialBalanceSol: Number(u.paperInitialBalanceSol ?? 1),
+  },
+
+  specialModes: {
+    rebound: {
+      enabled: u.specialModes?.rebound?.enabled ?? false,
+      minDropPct: Number(u.specialModes?.rebound?.minDropPct ?? 35),
+      maxDropPct: Number(u.specialModes?.rebound?.maxDropPct ?? 70),
+      minVolume: Number(u.specialModes?.rebound?.minVolume ?? 5_000),
+      minVolumeTrendRatio: Number(u.specialModes?.rebound?.minVolumeTrendRatio ?? 0.6),
+      minLiquidityForRebound: Number(u.specialModes?.rebound?.minLiquidityForRebound ?? 15_000),
+      minFeeActiveTvlRatio: Number(u.specialModes?.rebound?.minFeeActiveTvlRatio ?? 0.05),
+      minHypeScore: Number(u.specialModes?.rebound?.minHypeScore ?? 20),
+      requireExternalSignal: u.specialModes?.rebound?.requireExternalSignal ?? true,
+      cooldownMinutes: Number(u.specialModes?.rebound?.cooldownMinutes ?? 180),
+      maxPositionSizePct: Number(u.specialModes?.rebound?.maxPositionSizePct ?? 0.07),
+      maxDeployAmountSol: Number(u.specialModes?.rebound?.maxDeployAmountSol ?? 0.5),
+      bidAskAllocationPct: Number(u.specialModes?.rebound?.bidAskAllocationPct ?? 50),
+      spotAllocationPct: Number(u.specialModes?.rebound?.spotAllocationPct ?? 50),
+      upperRangePct: Number(u.specialModes?.rebound?.upperRangePct ?? 150),
+      preferAthUpperRange: u.specialModes?.rebound?.preferAthUpperRange ?? true,
+      stopLossPct: Number(u.specialModes?.rebound?.stopLossPct ?? -18),
+      takeProfitPct: Number(u.specialModes?.rebound?.takeProfitPct ?? 25),
+      maxHoldMinutes: Number(u.specialModes?.rebound?.maxHoldMinutes ?? 180),
+      minOrganic: Number(u.specialModes?.rebound?.minOrganic ?? 50),
+      maxTop10Pct: Number(u.specialModes?.rebound?.maxTop10Pct ?? 60),
+      scoreBoost: Number(u.specialModes?.rebound?.scoreBoost ?? 1.15),
+      dryRunOnly: u.specialModes?.rebound?.dryRunOnly ?? true,
+      allowTwoPositionFallback: u.specialModes?.rebound?.allowTwoPositionFallback ?? true,
+    },
+  },
+
   // ─── Scheduling ─────────────────────────
   schedule: {
     managementIntervalMin:  u.managementIntervalMin  ?? 10,
@@ -146,6 +264,47 @@ export const config = {
   },
 
   // ─── LLM Settings ──────────────────────
+  // Two-layer entry timing: slow screening builds a watchlist, this scanner
+  // polls only that short list for 5m activity bursts.
+  fastScanner: {
+    enabled: u.fastScannerEnabled ?? false,
+    autoDeploy: u.fastScannerAutoDeploy ?? true,
+    timeframe: u.fastScannerTimeframe ?? "5m",
+    pollIntervalSec: Number(u.fastScannerPollIntervalSec ?? 30),
+    watchlistLimit: Number(u.fastScannerWatchlistLimit ?? 12),
+    candidateLimit: Number(u.fastScannerCandidateLimit ?? 50),
+    watchlistRefreshMin: Number(u.fastScannerWatchlistRefreshMin ?? 15),
+    watchlistCategory: u.fastScannerWatchlistCategory ?? u.category ?? "trending",
+    watchlistMinTvl: Number(u.fastScannerWatchlistMinTvl ?? 5_000),
+    watchlistMaxTvl: u.fastScannerWatchlistMaxTvl ?? 500_000,
+    watchlistMinVolume: Number(u.fastScannerWatchlistMinVolume ?? 500),
+    watchlistMinOrganic: Number(u.fastScannerWatchlistMinOrganic ?? 45),
+    watchlistMinQuoteOrganic: u.fastScannerWatchlistMinQuoteOrganic === null
+      ? null
+      : Number(u.fastScannerWatchlistMinQuoteOrganic ?? 60),
+    watchlistMinHolders: Number(u.fastScannerWatchlistMinHolders ?? 50),
+    watchlistMinMcap: Number(u.fastScannerWatchlistMinMcap ?? 50_000),
+    watchlistMaxMcap: Number(u.fastScannerWatchlistMaxMcap ?? 50_000_000),
+    watchlistMinBinStep: Number(u.fastScannerWatchlistMinBinStep ?? 10),
+    watchlistMaxBinStep: Number(u.fastScannerWatchlistMaxBinStep ?? 125),
+    watchlistMinFeeActiveTvlRatio: Number(u.fastScannerWatchlistMinFeeActiveTvlRatio ?? 0.02),
+    rollingWindowSec: Number(u.fastScannerRollingWindowSec ?? 300),
+    maxConcurrentRequests: Number(u.fastScannerMaxConcurrentRequests ?? 3),
+    minSamples: Number(u.fastScannerMinSamples ?? 3),
+    minVolume5mUsd: Number(u.fastScannerMinVolume5mUsd ?? Math.max(Number(u.minVolume ?? 0), 5_000)),
+    volumeSpikeRatio: Number(u.fastScannerVolumeSpikeRatio ?? 1.8),
+    minVolumeDeltaUsd: Number(u.fastScannerMinVolumeDeltaUsd ?? 1_000),
+    minSwapCount5m: Number(u.fastScannerMinSwapCount5m ?? 10),
+    swapCountSpikeRatio: Number(u.fastScannerSwapCountSpikeRatio ?? 1.4),
+    minSwapCountDelta: Number(u.fastScannerMinSwapCountDelta ?? 4),
+    buySellImbalanceRatio: Number(u.fastScannerBuySellImbalanceRatio ?? 1.2),
+    minPriceChangePct: Number(u.fastScannerMinPriceChangePct ?? 0),
+    minTriggerSignals: Number(u.fastScannerMinTriggerSignals ?? 2),
+    requireVolumeSpike: u.fastScannerRequireVolumeSpike ?? true,
+    triggerCooldownMin: Number(u.fastScannerTriggerCooldownMin ?? 60),
+    logEveryTicks: Number(u.fastScannerLogEveryTicks ?? 10),
+  },
+
   llm: {
     temperature: u.temperature ?? 0.373,
     maxTokens:   u.maxTokens   ?? 4096,
@@ -167,7 +326,26 @@ export const config = {
     minSamples:     u.darwinMinSamples  ?? 10,
   },
 
+  // Adaptive config tuning from closed-position performance.
+  // Modes: off | suggest | apply_dry_run | apply_live
+  autoTune: {
+    enabled:       u.autoTuneEnabled       ?? true,
+    mode:          u.autoTuneMode          ?? "suggest",
+    minSamples:    u.autoTuneMinSamples    ?? 5,
+    maxChangePct:  u.autoTuneMaxChangePct  ?? 0.15,
+    recordSuggestions: u.autoTuneRecordSuggestions ?? true,
+  },
+
   // ─── Common Token Mints ────────────────
+  // Dedicated AI provider for learning / auto-tune analysis.
+  // This is intentionally separate from the main manager/screener LLM.
+  learningAi: {
+    enabled: u.learningAiEnabled ?? false,
+    baseUrl: nonEmptyString(u.learningAiBaseUrl, process.env.LEARNING_AI_BASE_URL),
+    apiKey: nonEmptyString(u.learningAiApiKey, process.env.LEARNING_AI_API_KEY),
+    model: nonEmptyString(u.learningAiModel, process.env.LEARNING_AI_MODEL, "mimo-v2.5-pro"),
+  },
+
   tokens: {
     SOL:  "So11111111111111111111111111111111111111112",
     USDC: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
@@ -293,6 +471,10 @@ export function reloadScreeningThresholds() {
     if (fresh.maxBotHoldersPct  != null) s.maxBotHoldersPct = fresh.maxBotHoldersPct;
     if (fresh.allowedLaunchpads !== undefined) s.allowedLaunchpads = fresh.allowedLaunchpads;
     if (fresh.blockedLaunchpads !== undefined) s.blockedLaunchpads = fresh.blockedLaunchpads;
+    if (fresh.migratedPumpfunMode !== undefined) s.migratedPumpfunMode = fresh.migratedPumpfunMode;
+    if (fresh.migratedPumpfunMaxMigrationAgeHours !== undefined) s.migratedPumpfunMaxMigrationAgeHours = fresh.migratedPumpfunMaxMigrationAgeHours;
+    if (fresh.migratedPumpfunMinMigrationAgeMinutes !== undefined) s.migratedPumpfunMinMigrationAgeMinutes = fresh.migratedPumpfunMinMigrationAgeMinutes;
+    if (fresh.migratedPumpfunUseTokenAgeFallback !== undefined) s.migratedPumpfunUseTokenAgeFallback = fresh.migratedPumpfunUseTokenAgeFallback;
     const minBinsBelow = numericConfig(fresh.minBinsBelow) ?? config.strategy.minBinsBelow;
     const maxBinsBelow = numericConfig(fresh.maxBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.maxBinsBelow;
     const defaultBinsBelow = numericConfig(fresh.defaultBinsBelow) ?? numericConfig(fresh.binsBelow) ?? config.strategy.defaultBinsBelow ?? maxBinsBelow;

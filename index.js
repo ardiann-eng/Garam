@@ -7,7 +7,7 @@ import { agentLoop } from "./agent.js";
 import { log } from "./logger.js";
 import { getMyPositions, closePosition, getActiveBin } from "./tools/dlmm.js";
 import { getWalletBalances } from "./tools/wallet.js";
-import { getTopCandidates } from "./tools/screening.js";
+import { getTopCandidates, shouldExitByRsiMacd, shouldTriggerSafetyExit } from "./tools/screening.js";
 import { config, reloadScreeningThresholds, computeDeployAmount } from "./config.js";
 import { evolveThresholds, getPerformanceSummary } from "./lessons.js";
 import { executeTool, registerCronRestarter } from "./tools/executor.js";
@@ -23,19 +23,21 @@ import {
   editMessageWithButtons,
   answerCallbackQuery,
   notifyOutOfRange,
+  notifyFastScanner,
   isEnabled as telegramEnabled,
   createLiveMessage,
 } from "./telegram.js";
 import { generateBriefing } from "./briefing.js";
-import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, setPositionInstruction, updatePnlAndCheckExits, queuePeakConfirmation, resolvePendingPeak, queueTrailingDropConfirmation, resolvePendingTrailingDrop } from "./state.js";
+import { getLastBriefingDate, setLastBriefingDate, getTrackedPosition, getTrackedPositions, getPaperWalletSummary, setPositionInstruction, updatePnlAndCheckExits, queuePeakConfirmation, resolvePendingPeak, queueTrailingDropConfirmation, resolvePendingTrailingDrop, getLogicalPositionCount } from "./state.js";
 import { getActiveStrategy } from "./strategy-library.js";
-import { recordPositionSnapshot, recallForPool, addPoolNote } from "./pool-memory.js";
+import { recordPositionSnapshot, recallForPool, addPoolNote, getRecentPoolAiAnalysis, recordPoolAiAnalysis } from "./pool-memory.js";
 import { checkSmartWalletsOnPool } from "./smart-wallets.js";
 import { getTokenNarrative, getTokenInfo } from "./tools/token.js";
 import { stageSignals } from "./signal-tracker.js";
 import { getWeightsSummary } from "./signal-weights.js";
 import { bootstrapHiveMind, ensureAgentId, getHiveMindPullMode, isHiveMindEnabled, pullHiveMindLessons, pullHiveMindPresets, registerHiveMindAgent, startHiveMindBackgroundSync } from "./hivemind.js";
 import { appendDecision } from "./decision-log.js";
+import { scanFastScannerWatchlist, setFastScannerWatchlist } from "./tools/fast-scanner.js";
 
 import { REPO_ROOT, repoPath } from "./repo-root.js";
 
@@ -66,6 +68,7 @@ const DEPLOY = config.management.deployAmountSol;
 const timers = {
   managementLastRun: null,
   screeningLastRun: null,
+  fastScannerLastRun: null,
 };
 
 function nextRunIn(lastRun, intervalMin) {
@@ -84,7 +87,10 @@ function formatCountdown(seconds) {
 function buildPrompt() {
   const mgmt = formatCountdown(nextRunIn(timers.managementLastRun, config.schedule.managementIntervalMin));
   const scrn = formatCountdown(nextRunIn(timers.screeningLastRun, config.schedule.screeningIntervalMin));
-  return `[manage: ${mgmt} | screen: ${scrn}]\n> `;
+  const fast = config.fastScanner?.enabled
+    ? ` | fast: ${formatCountdown(nextRunIn(timers.fastScannerLastRun, (config.fastScanner.pollIntervalSec ?? 30) / 60))}`
+    : "";
+  return `[manage: ${mgmt} | screen: ${scrn}${fast}]\n> `;
 }
 
 // ═══════════════════════════════════════════
@@ -101,11 +107,242 @@ const TRAILING_PEAK_CONFIRM_DELAY_MS = 15_000;
 const TRAILING_PEAK_CONFIRM_TOLERANCE = 0.85;
 const TRAILING_DROP_CONFIRM_DELAY_MS = 15_000;
 const TRAILING_DROP_CONFIRM_TOLERANCE_PCT = 1.0;
+let _fastScannerBusy = false;
 
 /** Strip <think>...</think> reasoning blocks that some models leak into output */
 function stripThink(text) {
   if (!text) return text;
   return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+function cleanScreeningReport(text) {
+  const cleaned = stripThink(text);
+  if (!cleaned) return cleaned;
+  const markers = [
+    "Laporan Screening",
+    "Status Screening",
+    "Posisi LP Dibuka",
+    "Tidak Ada Deployment",
+    "Tidak Ada Deploy",
+  ];
+  const idx = markers
+    .map((marker) => cleaned.indexOf(marker))
+    .filter((i) => i >= 0)
+    .sort((a, b) => a - b)[0];
+  return idx > 0 ? cleaned.slice(idx).trim() : cleaned.trim();
+}
+
+const AI_POOL_ANALYSIS_CACHE_HOURS = Math.max(0.25, Number(process.env.AI_POOL_ANALYSIS_CACHE_HOURS || 4));
+const _telegramDuplicateSentAt = new Map();
+let _suppressedNoCandidateCycles = 0;
+
+function getCachedCandidateAnalyses(passing = []) {
+  return passing.map(({ pool }) => ({
+    pool,
+    cache: getRecentPoolAiAnalysis(pool.pool, {
+      pool,
+      maxAgeHours: AI_POOL_ANALYSIS_CACHE_HOURS,
+    }),
+  }));
+}
+
+function formatCachedAiSkipReport(cachedAnalyses = []) {
+  const lines = [
+    "📌 Screening selesai tanpa panggilan AI.",
+    "",
+    "Semua kandidat yang lolos sudah dianalisis dalam cache terbaru dan metriknya belum berubah material.",
+    "",
+    "Kandidat cached:",
+  ];
+  for (const { pool, cache } of cachedAnalyses.slice(0, 5)) {
+    lines.push(`- ${pool.name}: ${cache?.decision || "cached"} (${cache?.age_minutes ?? "?"}m lalu)`);
+  }
+  lines.push("", "Bot akan analisis ulang otomatis kalau cache kedaluwarsa atau metrik pool berubah signifikan.");
+  return lines.join("\n");
+}
+
+function telegramNotifyConfig() {
+  return config.telegramNotifications || {};
+}
+
+function normalizeNotifyKey(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/`[^`]+`/g, "")
+    .replace(/[a-z0-9]{32,}/g, "<addr>")
+    .replace(/\d+(\.\d+)?/g, "<n>")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 260);
+}
+
+function isDuplicateTelegramEvent(key, cooldownMin = 90) {
+  const now = Date.now();
+  const last = _telegramDuplicateSentAt.get(key) || 0;
+  const cooldownMs = Math.max(1, Number(cooldownMin || 90)) * 60_000;
+  if (now - last < cooldownMs) return true;
+  _telegramDuplicateSentAt.set(key, now);
+  return false;
+}
+
+function isRoutineNoCandidateReport(text) {
+  const report = String(text || "").toLowerCase();
+  return report.includes("tidak ada kandidat") ||
+    report.includes("no candidate") ||
+    report.includes("semua pool tersaring") ||
+    report.includes("screening selesai tanpa panggilan ai");
+}
+
+function isImportantScreeningReport(text) {
+  const report = String(text || "").toLowerCase();
+  return report.includes("posisi lp dibuka") ||
+    report.includes("posisi baru berhasil dibuka") ||
+    report.includes("screening cycle failed") ||
+    report.includes("pre-check failed") ||
+    report.includes("gagal") ||
+    report.includes("error");
+}
+
+function getFirstListItem(block = "") {
+  return String(block || "")
+    .split("\n")
+    .map((line) => line.replace(/^[-•]\s*/, "").trim())
+    .filter(Boolean)[0];
+}
+
+function compactScreeningReport(text) {
+  const raw = stripThink(text);
+  const statusMatch = raw.match(/(?:\*\*)?Status(?:\*\*)?:\s*([^\n]+)/i);
+  const nameMatch = raw.match(/(?:\*\*)?Nama(?:\*\*)?:\s*([^\n]+)/i);
+  const topMatch = raw.match(/(?:\*\*)?Top(?:\*\*)?:\s*([^\n]+)/i);
+  const poolMatch = raw.match(/\*\*(?:Pool Terpilih|Pool):\*\*[\s\S]*?\*\*Nama:\*\*\s*([^\n]+)/i) ||
+    raw.match(/(?:\*\*)?Pool(?:\*\*)?:\s*([^\n]+)/i);
+  const amountMatch = raw.match(/(?:\*\*)?(?:Modal|Investasi)(?:\*\*)?:\s*([^\n]+)/i);
+  const rangeLineMatch = raw.match(/(?:\*\*)?Range(?:\*\*)?:\s*([^\n]+)/i);
+  const rangeMatch = raw.match(/\*\*(?:Range LP|Rentang Harga):\*\*([\s\S]*?)(?:\n\n|\*\*Risiko|\*\*Keputusan|$)/i);
+  const riskLineMatch = raw.match(/(?:\*\*)?Risk(?:\*\*)?:\s*([^\n]+)/i);
+  const riskMatch = raw.match(/\*\*(?:Risiko(?: yang Dipantau)?|Catatan Risiko):\*\*([\s\S]*?)(?:\n\n|\*\*Keputusan|\*\*Aksi|$)/i);
+  const decisionLineMatch = raw.match(/(?:\*\*)?Why(?:\*\*)?:\s*([^\n]+)/i);
+  const rejectedLineMatch = raw.match(/(?:\*\*)?Rejected(?:\*\*)?:\s*([^\n]+)/i);
+  const decisionMatch = raw.match(/\*\*(?:Keputusan Agent|Analisis Keputusan|Ringkasan Singkat):\*\*([\s\S]*?)(?:\n\n|\*\*Pool|\*\*Data|\*\*Kandidat|$)/i);
+  const reasonMatch = raw.match(/(?:\*\*Alasan Utama Tidak Deploy:\*\*|❌ \*\*Alasan Tidak Deploy:\*\*|\*\*Alasan Tidak Deploy:\*\*)([\s\S]*?)(?:\n\n|\*\*Catatan|\*\*Kandidat|\*\*Langkah|$)/i);
+  const nextLineMatch = raw.match(/(?:\*\*)?Next(?:\*\*)?:\s*([^\n]+)/i);
+  const nextMatch = raw.match(/\*\*(?:Langkah Berikutnya|Aksi Berikutnya):\*\*([\s\S]*?)$/i);
+  const firstReason = decisionLineMatch?.[1]?.trim() || getFirstListItem(reasonMatch?.[1]);
+  const firstRisk = riskLineMatch?.[1]?.trim() || getFirstListItem(riskMatch?.[1]);
+  const decision = String(decisionLineMatch?.[1] || decisionMatch?.[1] || "").replace(/\s+/g, " ").trim();
+  const next = String(nextLineMatch?.[1] || nextMatch?.[1] || "").replace(/\s+/g, " ").trim();
+  const status = statusMatch?.[1]?.trim() || "Tidak ada deployment";
+  const deployed = /posisi lp dibuka|posisi baru berhasil|deploy berhasil/i.test(raw);
+  const topName = (deployed ? poolMatch?.[1] : (topMatch?.[1] || nameMatch?.[1]))?.trim();
+
+  if (deployed) {
+    return [
+      "🤖 **Meridian • Screening**",
+      `✅ ${status}`,
+      topName ? `${topName} dipilih untuk posisi LP.` : null,
+      amountMatch ? `Modal: ${amountMatch[1].trim()}` : null,
+      rangeLineMatch ? `Range: ${rangeLineMatch[1].trim()}` : rangeMatch ? `Range: ${getFirstListItem(rangeMatch[1]) || "lihat detail posisi"}` : null,
+      decision ? decision.slice(0, 220) : null,
+      firstRisk ? `Pantau: ${firstRisk.slice(0, 180)}` : "Pantau range, fee, dan kondisi on-chain.",
+    ].filter(Boolean).join("\n");
+  }
+
+
+  return [
+    "🤖 **Meridian • Screening**",
+    `⛔ ${status}`,
+    `${topName || "Tidak ada kandidat kuat"} jadi kandidat terkuat.`,
+    firstReason ? firstReason.slice(0, 220) : null,
+    firstRisk ? `Entry ditahan karena ${firstRisk.slice(0, 170)}` : "Entry ditahan karena reward belum cukup untuk menutup risiko LP.",
+    rejectedLineMatch ? `Kandidat lain: ${rejectedLineMatch[1].trim().slice(0, 150)}` : null,
+    next ? next.slice(0, 180) : "Tunggu cycle berikutnya atau cek /pool.",
+  ].filter(Boolean).join("\n");
+}
+
+function compactNoDeployReport(text) {
+  const raw = stripThink(text);
+  const statusMatch = raw.match(/\*\*Status:\*\*\s*([^\n]+)/i);
+  const nameMatch = raw.match(/\*\*Nama:\*\*\s*([^\n]+)/i);
+  const reasonMatch = raw.match(/(?:\*\*Alasan Utama Tidak Deploy:\*\*|❌ \*\*Alasan Tidak Deploy:\*\*)([\s\S]*?)(?:\n\n|\*\*Catatan|\*\*Kandidat|\*\*Langkah|$)/i);
+  const firstReason = reasonMatch?.[1]
+    ?.split("\n")
+    .map((line) => line.replace(/^[-•]\s*/, "").trim())
+    .filter(Boolean)[0];
+  return [
+    "🤖 **Meridian Screening**",
+    `Status: ${statusMatch?.[1]?.trim() || "Tidak ada deployment"}`,
+    `Top: ${nameMatch?.[1]?.trim() || "Tidak ada kandidat kuat"}`,
+    firstReason ? `Reason: ${firstReason.slice(0, 220)}` : null,
+    "Next: tunggu cycle berikutnya atau cek /pool.",
+  ].filter(Boolean).join("\n");
+}
+
+function prepareScreeningTelegramReport(report) {
+  const cfg = telegramNotifyConfig();
+  const text = cleanScreeningReport(report);
+  const cooldown = cfg.duplicateCooldownMin ?? 90;
+  const noCandidate = isRoutineNoCandidateReport(text);
+  const important = isImportantScreeningReport(text);
+
+  if (noCandidate && cfg.quietMode !== false && cfg.notifyNoCandidate !== true && !important) {
+    _suppressedNoCandidateCycles += 1;
+    const digestEvery = Math.max(0, Number(cfg.noCandidateDigestEvery ?? 5));
+    if (digestEvery > 0 && _suppressedNoCandidateCycles % digestEvery === 0) {
+      const digest = [
+        "🤖 **Meridian Quiet Digest**",
+        `${_suppressedNoCandidateCycles} routine screening result ditekan.`,
+        "Status terbaru: belum ada kandidat yang layak.",
+        "Detail tetap tercatat di audit log.",
+      ].join("\n");
+      const key = `screening_digest:${normalizeNotifyKey(digest)}`;
+      if (!isDuplicateTelegramEvent(key, cooldown)) return { send: true, text: digest };
+    }
+    log("telegram_quiet", "Suppressed routine no-candidate screening notification");
+    return { send: false, text };
+  }
+
+  if (text.includes("Screening selesai tanpa panggilan AI") && cfg.notifyAiSkipped !== true && cfg.quietMode !== false) {
+    log("telegram_quiet", "Suppressed AI-cache screening notification");
+    return { send: false, text };
+  }
+
+  const systemError = /screening cycle failed|pre-check failed|agent loop error/i.test(text);
+  const shouldCompact = cfg.compactNoDeploy !== false &&
+    !systemError &&
+    /tidak ada deployment|tidak jadi deploy|tidak deploy|no deploy|posisi lp dibuka|posisi baru berhasil/i.test(text);
+  const compact = shouldCompact
+    ? compactScreeningReport(text)
+    : text;
+  const key = `screening:${normalizeNotifyKey(compact)}`;
+  if (!important && isDuplicateTelegramEvent(key, cooldown)) {
+    log("telegram_quiet", "Suppressed duplicate screening notification");
+    return { send: false, text: compact };
+  }
+  if (!noCandidate) _suppressedNoCandidateCycles = 0;
+  return { send: true, text: compact };
+}
+
+function isRoutineManagementReport(text) {
+  const report = String(text || "").toLowerCase();
+  return report.includes("tidak ada posisi terbuka") ||
+    report.includes("semua posisi stabil") ||
+    report.includes("no tool actions needed");
+}
+
+function prepareManagementTelegramReport(report) {
+  const cfg = telegramNotifyConfig();
+  const text = stripThink(report || "");
+  if (cfg.quietMode !== false && cfg.notifyNoPositionManagement !== true && isRoutineManagementReport(text)) {
+    log("telegram_quiet", "Suppressed routine management notification");
+    return { send: false, text };
+  }
+  const key = `management:${normalizeNotifyKey(text)}`;
+  if (isDuplicateTelegramEvent(key, cfg.duplicateCooldownMin ?? 90)) {
+    log("telegram_quiet", "Suppressed duplicate management notification");
+    return { send: false, text };
+  }
+  return { send: true, text };
 }
 
 function sanitizeUntrustedPromptText(text, maxLen = 500) {
@@ -201,6 +438,7 @@ async function maybeRunMissedBriefing() {
 function stopCronJobs() {
   for (const task of _cronTasks) task.stop();
   if (_cronTasks._pnlPollInterval) clearInterval(_cronTasks._pnlPollInterval);
+  if (_cronTasks._fastScannerInterval) clearInterval(_cronTasks._fastScannerInterval);
   _cronTasks = [];
 }
 
@@ -215,7 +453,7 @@ export async function runManagementCycle({ silent = false } = {}) {
   const screeningCooldownMs = 5 * 60 * 1000;
 
   try {
-    if (!silent && telegramEnabled()) {
+    if (!silent && telegramEnabled() && telegramNotifyConfig().notifyManagementStart === true) {
       liveMessage = await createLiveMessage("🤖 Meridian • Management", "Memindai posisi terbuka...");
     }
     const livePositions = await getMyPositions({ force: true }).catch(() => null);
@@ -224,7 +462,7 @@ export async function runManagementCycle({ silent = false } = {}) {
     if (positions.length === 0) {
       log("cron", "No open positions — triggering screening cycle");
       mgmtReport = "📭 Tidak ada posisi terbuka saat ini.\nMemulai siklus screening otomatis...";
-      runScreeningCycle().catch((e) => log("cron_error", `Triggered screening failed: ${e.message}`));
+      runScreeningCycle({ silent: true }).catch((e) => log("cron_error", `Triggered screening failed: ${e.message}`));
       return mgmtReport;
     }
 
@@ -244,7 +482,17 @@ export async function runManagementCycle({ silent = false } = {}) {
       ) {
         schedulePeakConfirmation(p.position);
       }
-      const exit = updatePnlAndCheckExits(p.position, p, config.management);
+      const rsiMacdExit = await shouldExitByRsiMacd(p).catch((error) => ({
+        triggered: false,
+        reason: `RSI+MACD exit unavailable: ${error.message}`,
+      }));
+      if (rsiMacdExit.triggered) {
+        exitMap.set(p.position, rsiMacdExit.reason);
+        log("state", `Exit alert for ${p.pair}: ${rsiMacdExit.reason}`);
+        continue;
+      }
+
+      const exit = updatePnlAndCheckExits(p.position, p, config.management, config.exitLogic);
       if (exit) {
         if (exit.action === "TRAILING_TP" && exit.needs_confirmation && shouldUsePnlRecheck()) {
           if (queueTrailingDropConfirmation(p.position, exit.peak_pnl_pct, exit.current_pnl_pct, config.management.trailingDropPct)) {
@@ -254,6 +502,13 @@ export async function runManagementCycle({ silent = false } = {}) {
         }
         exitMap.set(p.position, exit.reason);
         log("state", `Exit alert for ${p.pair}: ${exit.reason}`);
+        continue;
+      }
+
+      const safetyExit = shouldTriggerSafetyExit(p);
+      if (safetyExit.triggered) {
+        exitMap.set(p.position, safetyExit.reason);
+        log("state", `Exit alert for ${p.pair}: ${safetyExit.reason}`);
       }
     }
 
@@ -330,6 +585,10 @@ export async function runManagementCycle({ silent = false } = {}) {
     if (actionPositions.length > 0) {
       log("cron", `Management: ${actionPositions.length} action(s) needed — invoking LLM [model: ${config.llm.managementModel}]`);
 
+      if (!silent && telegramEnabled() && !liveMessage) {
+        liveMessage = await createLiveMessage("🤖 Meridian • Management", `${actionPositions.length} posisi butuh aksi.`);
+      }
+
       const actionBlocks = actionPositions.map((p) => {
         const act = actionMap.get(p.position);
         return [
@@ -371,7 +630,7 @@ After executing, write a brief one-line result per position.
     const afterCount = afterPositions?.positions?.length ?? 0;
     if (afterCount < config.risk.maxPositions && Date.now() - _screeningLastTriggered > screeningCooldownMs) {
       log("cron", `Post-management: ${afterCount}/${config.risk.maxPositions} positions — triggering screening`);
-      runScreeningCycle().catch((e) => log("cron_error", `Triggered screening failed: ${e.message}`));
+      runScreeningCycle({ silent: true }).catch((e) => log("cron_error", `Triggered screening failed: ${e.message}`));
     }
   } catch (error) {
     log("cron_error", `Management cycle failed: ${error.message}`);
@@ -380,8 +639,12 @@ After executing, write a brief one-line result per position.
     _managementBusy = false;
     if (!silent && telegramEnabled()) {
       if (mgmtReport) {
-        if (liveMessage) await liveMessage.finalize(stripThink(mgmtReport)).catch(() => {});
-        else sendMarkdown(`🤖 **Meridian • Manajemen**\n\n${stripThink(mgmtReport)}`).catch(() => { });
+        const prepared = prepareManagementTelegramReport(mgmtReport);
+        if (!prepared.send) {
+          log("telegram_quiet", "Management report not sent to Telegram");
+          if (liveMessage) await liveMessage.finalize("Siklus management selesai. Detail dicatat di audit log.").catch(() => {});
+        } else if (liveMessage) await liveMessage.finalize(prepared.text).catch(() => {});
+        else sendMarkdown(`🤖 **Meridian • Manajemen**\n\n${prepared.text}`).catch(() => { });
       }
       for (const p of positions) {
         if (!p.in_range && p.minutes_out_of_range >= config.management.outOfRangeWaitMinutes) {
@@ -407,20 +670,36 @@ export async function runScreeningCycle({ silent = false } = {}) {
   let screenReport = null;
   try {
     [prePositions, preBalance] = await Promise.all([getMyPositions({ force: true }), getWalletBalances()]);
-    if (prePositions.total_positions >= config.risk.maxPositions) {
-      log("cron", `Screening skipped — max positions reached (${prePositions.total_positions}/${config.risk.maxPositions})`);
-      screenReport = `Screening skipped — max positions reached (${prePositions.total_positions}/${config.risk.maxPositions}).`;
+    const logicalCount = config.dualSided?.enabled ? getLogicalPositionCount() : prePositions.total_positions;
+    if (logicalCount >= config.risk.maxPositions) {
+      log("cron", `Screening skipped — max positions reached (${logicalCount}/${config.risk.maxPositions}${config.dualSided?.enabled ? " logical" : ""})`);
+      screenReport = `Screening skipped — max positions reached (${logicalCount}/${config.risk.maxPositions}).`;
       appendDecision({
         type: "skip",
         actor: "SCREENER",
         summary: "Screening skipped",
-        reason: `Max positions reached (${prePositions.total_positions}/${config.risk.maxPositions})`,
+        reason: `Max positions reached (${logicalCount}/${config.risk.maxPositions})`,
       });
       _screeningBusy = false;
       return screenReport;
     }
     const minRequired = config.management.deployAmountSol + config.management.gasReserve;
     const isDryRun = process.env.DRY_RUN === "true";
+    const paperRequiresBalance = isDryRun && config.paper?.enabled !== false && config.paper?.requiresWalletBalance !== false;
+    const paperMinRequired = config.management.minSolToOpen ?? config.management.deployAmountSol ?? 0;
+    const paperWallet = paperRequiresBalance ? getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1) : null;
+    if (paperRequiresBalance && paperWallet.balance_sol < paperMinRequired) {
+      log("cron", `Screening skipped — paper wallet balance too low (${paperWallet.balance_sol.toFixed(3)} < ${paperMinRequired} SOL)`);
+      screenReport = `Screening skipped — paper wallet balance too low (${paperWallet.balance_sol.toFixed(3)} < ${paperMinRequired} SOL).`;
+      appendDecision({
+        type: "skip",
+        actor: "SCREENER",
+        summary: "Screening skipped",
+        reason: `Paper wallet balance too low (${paperWallet.balance_sol.toFixed(3)} < ${paperMinRequired} SOL)`,
+      });
+      _screeningBusy = false;
+      return screenReport;
+    }
     if (!isDryRun && preBalance.sol < minRequired) {
       log("cron", `Screening skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired} needed for deploy + gas)`);
       screenReport = `Screening skipped — insufficient SOL (${preBalance.sol.toFixed(3)} < ${minRequired} needed for deploy + gas).`;
@@ -439,16 +718,20 @@ export async function runScreeningCycle({ silent = false } = {}) {
     _screeningBusy = false;
     return screenReport;
   }
-  if (!silent && telegramEnabled()) {
-    liveMessage = await createLiveMessage("🤖 Meridian • Screening", "Mencari pool terbaik...");
+  if (!silent && telegramEnabled() && telegramNotifyConfig().notifyScreeningStart === true) {
+    liveMessage = await createLiveMessage("🤖 Meridian • Screening", "Agent sedang mencari pool DLMM yang layak untuk LP...");
   }
   timers.screeningLastRun = Date.now();
   log("cron", `Starting screening cycle [model: ${config.llm.screeningModel}]`);
   try {
     // Reuse pre-fetched balance — no extra RPC call needed
     const currentBalance = preBalance;
-    const deployAmount = computeDeployAmount(currentBalance.sol);
-    log("cron", `Computed deploy amount: ${deployAmount} SOL (wallet: ${currentBalance.sol} SOL)`);
+    const paperWallet = process.env.DRY_RUN === "true" && config.paper?.enabled !== false
+      ? getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1)
+      : null;
+    const deployBalanceSol = paperWallet ? paperWallet.balance_sol : currentBalance.sol;
+    const deployAmount = computeDeployAmount(deployBalanceSol);
+    log("cron", `Computed deploy amount: ${deployAmount} SOL (${paperWallet ? `paper wallet: ${deployBalanceSol} SOL` : `wallet: ${currentBalance.sol} SOL`})`);
 
     // Load active strategy
     const activeStrategy = getActiveStrategy();
@@ -502,12 +785,17 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
       return true;
     });
+    log(
+      "screening_summary",
+      `Recon funnel | candidates_for_recon=${candidates.length} | recon_pass=${passing.length} | recon_reject=${filteredOut.length} | final_before_ai=${passing.length}`,
+    );
 
     if (passing.length === 0) {
       const combined = filteredOut.length > 0 ? filteredOut : earlyFilteredExamples;
       const combinedExamples = combined.slice(0, 3)
         .map((entry) => `- ${entry.name}: ${entry.reason}`)
         .join("\n");
+      log("ai_budget", "Skipped screening AI — no candidate passed deterministic/recon filters");
       screenReport = combinedExamples
         ? `📭 Tidak ada kandidat yang lolos filter.\n\n❌ Ditolak:\n${combinedExamples}`
         : `📭 Tidak ada kandidat yang memenuhi kriteria saat ini.\nSemua pool tersaring oleh filter launchpad atau kualitas holder.`;
@@ -525,6 +813,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
       const skipReason = getLoneCandidateSkipReason(passing[0]);
       if (skipReason) {
         const candidateName = passing[0].pool?.name || "unknown";
+        log("ai_budget", `Skipped screening AI — single candidate ${candidateName} failed deterministic lone-candidate rule: ${skipReason}`);
         screenReport = [
           "⛔ Tidak Jadi Deploy",
           "",
@@ -549,6 +838,25 @@ export async function runScreeningCycle({ silent = false } = {}) {
       }
     }
 
+    const cachedAnalyses = getCachedCandidateAnalyses(passing);
+    if (cachedAnalyses.length > 0 && cachedAnalyses.every((entry) => entry.cache)) {
+      screenReport = formatCachedAiSkipReport(cachedAnalyses);
+      log("ai_budget", `Skipped screening AI — ${cachedAnalyses.length} candidate(s) already analyzed within ${AI_POOL_ANALYSIS_CACHE_HOURS}h cache window`);
+      appendDecision({
+        type: "no_deploy",
+        actor: "SCREENER",
+        summary: "AI skipped by pool analysis cache",
+        reason: `All ${cachedAnalyses.length} passing candidate(s) had fresh AI analysis cache`,
+        rejected: cachedAnalyses.slice(0, 5).map(({ pool, cache }) => `${pool.name}: cached ${cache.age_minutes}m ago (${cache.decision})`),
+        metrics: {
+          ai_skipped: true,
+          cache_hours: AI_POOL_ANALYSIS_CACHE_HOURS,
+          cached_candidates: cachedAnalyses.length,
+        },
+      });
+      return screenReport;
+    }
+
     // Pre-fetch active_bin for all passing candidates in parallel
     const activeBinResults = await Promise.allSettled(
       passing.map(({ pool }) => getActiveBin({ pool_address: pool.pool }))
@@ -571,6 +879,9 @@ export async function runScreeningCycle({ silent = false } = {}) {
       const safetyLine = pool.safety
         ? `  safety: score=${pool.safety.rugcheckScore ?? "unknown"}, lpLocked=${pool.safety.lpLockedPct != null ? `${pool.safety.lpLockedPct.toFixed(1)}%` : "unknown"}, program=${pool.safety.tokenProgram}${pool.safety.rugcheckUnreachable ? " (WARNING: Rugcheck unreachable - limit exposure to 50%)" : ""}${pool.safety.lowLpLocked ? " (WARNING: Low LP locking)" : ""}`
         : null;
+      const reboundLine = pool.special_mode === "rebound" && pool.rebound_signal?.triggered
+        ? `  special_mode: REBOUND - ${pool.rebound_signal.reason}; 1h=${pool.rebound_signal.metrics?.price_change_1h_pct ?? "?"}%, 4h=${pool.rebound_signal.metrics?.price_change_4h_pct ?? "?"}%, volTrend=${pool.rebound_signal.metrics?.volume_trend_ratio ?? "?"}x, hype=${pool.rebound_signal.metrics?.hype_score ?? "?"}; deploy_tool=deploy_rebound_position`
+        : null;
 
       const block = [
         `POOL: ${pool.name} (${pool.pool})`,
@@ -578,6 +889,7 @@ export async function runScreeningCycle({ silent = false } = {}) {
         `  audit: top10=${top10Pct}%, bots=${botPct}%, fees=${feesSol}SOL${launchpad ? `, launchpad=${launchpad}` : ""}`,
         pvpLine,
         safetyLine,
+        reboundLine,
         `  smart_wallets: ${sw?.in_pool?.length ?? 0} present${sw?.in_pool?.length ? ` → CONFIDENCE BOOST (${sw.in_pool.map(w => w.name).join(", ")})` : ""}`,
         activeBin != null ? `  active_bin: ${activeBin}` : null,
         priceChange != null ? `  1h: price${priceChange >= 0 ? "+" : ""}${priceChange}%, net_buyers=${netBuyers ?? "?"}` : null,
@@ -608,10 +920,13 @@ export async function runScreeningCycle({ silent = false } = {}) {
 
     let deployAttempted = false;
     let deploySucceeded = false;
+    if (!silent && telegramEnabled() && !liveMessage) {
+      liveMessage = await createLiveMessage("🤖 Meridian • Screening", `${passing.length} kandidat lolos filter. Menjalankan AI...`);
+    }
     const { content } = await agentLoop(`
 SCREENING CYCLE
 ${strategyBlock}
-Positions: ${prePositions.total_positions}/${config.risk.maxPositions} | SOL: ${currentBalance.sol.toFixed(3)} | Deploy: ${deployAmount} SOL
+Positions: ${prePositions.total_positions}/${config.risk.maxPositions} | SOL: ${deployBalanceSol.toFixed(3)}${paperWallet ? " paper" : ""} | Deploy: ${deployAmount} SOL
 
 PRE-LOADED CANDIDATES (${passing.length} pools):
 ${candidateBlocks.join("\n\n")}
@@ -619,12 +934,15 @@ ${candidateBlocks.join("\n\n")}
 STEPS:
 1. Decide if any candidate is actually worth deploying. One surviving candidate is not automatically good enough.
 2. Pick the best candidate based on narrative quality, smart wallets, and pool metrics.
-3. Call deploy_position (active_bin is pre-fetched above — no need to call get_active_bin).
+   Candidate bin_step is valid when it is within [${config.screening.minBinStep},${config.screening.maxBinStep}]. Do not apply stale bin_step ranges from older presets.
+3. If a candidate has special_mode=REBOUND and rebound_signal.triggered=true, call deploy_rebound_position instead of deploy_position. Keep amount omitted unless you need a smaller amount; the tool applies Rebound caps. Pass rebound_signal, pool_name, base_mint, volatility, fee_tvl_ratio, organic_score, max_price when available.
+4. Otherwise call deploy_position (active_bin is pre-fetched above — no need to call get_active_bin).
    bins_below = round(${config.strategy.minBinsBelow} + (candidate volatility/5)*(${config.strategy.maxBinsBelow - config.strategy.minBinsBelow})) clamped to [${config.strategy.minBinsBelow},${config.strategy.maxBinsBelow}].
    pass deploy_position.volatility = the candidate volatility value.
+   Also pass pool_name, base_mint, fee_tvl_ratio, organic_score, top10_pct, migration_age_hours, entry_tvl, entry_volume, and entry_holders when available from the candidate.
    For single-side SOL deploys, do not invent upside:
    set amount_y only, keep amount_x = 0, keep bins_above = 0, and let the upper bin stay at the active bin.
-4. Report in this exact format (use bold markdown tags for headers and bold list names, no horizontal lines, no tables, no pipe characters, translate all labels to Indonesian):
+5. Report in this exact format (use bold markdown tags for headers and bold list names, no horizontal lines, no tables, no pipe characters, translate all labels to Indonesian):
    🚀 **Posisi Baru Berhasil Dibuka**
 
    **Pasangan:** <pool name>
@@ -659,7 +977,7 @@ STEPS:
      range_coverage.upside_pct
      range_coverage.width_pct
 
-5. If no pool qualifies, report in this exact format instead:
+6. If no pool qualifies, report in this exact format instead:
    ⛔ **Laporan Screening: Tidak Ada Deployment**
 
    Siklus screening selesai tanpa menemukan entri yang memenuhi kriteria kelayakan.
@@ -671,15 +989,46 @@ STEPS:
 
    📋 **Daftar Kandidat Lain yang Ditolak:**
    <daftar flat singkat nama kandidat dan alasan singkat mengapa ditolak>
-IMPORTANT:
-- Keep the whole report compact and highly scannable for Telegram.
+FINAL REPORT FORMAT OVERRIDE:
+Use this final format instead of any earlier report template in this prompt.
+
+If deploy succeeds:
+🤖 **Meridian • Screening**
+
+✅ Posisi LP dibuka
+<pool name> dipilih untuk posisi LP.
+Modal: <deploy amount> SOL
+Strategi: <strategy>; Bin: <active_bin>
+Range: <downside %> downside; <total width %> total
+<1 kalimat kenapa pool ini layak>
+Pantau: <1 risiko utama yang harus dipantau>
+
+If no pool qualifies:
+🤖 **Meridian • Screening**
+
+⛔ Tidak deploy
+<kandidat terkuat atau Tidak ada> jadi kandidat terkuat.
+<alasan paling penting dalam 1 kalimat, pakai angka utama bila ada>
+Entry ditahan karena <risiko utama jika entry dipaksa>.
+Kandidat lain: <maks 2 kandidat lain + alasan super singkat>
+<aksi berikutnya dalam 1 kalimat>
+
+STRICT OUTPUT RULES:
+- Indonesian only.
+- Speak as "Agent", not as an analyst explaining your thoughts.
+- Do not write "The analysis is", "Let me", "I will", or hidden reasoning.
+- No horizontal lines, no tables, no pipe characters.
+- Keep the whole report under 9 short lines.
+- Use natural short lines like the templates above.
+- Do not use these labels: Why, Risk, Rejected, Next.
+- Do not add extra sections.
       `, config.llm.maxSteps, [], "SCREENER", config.llm.screeningModel, 2048, {
         onToolStart: async ({ name }) => {
-          if (name === "deploy_position") deployAttempted = true;
+          if (name === "deploy_position" || name === "deploy_rebound_position") deployAttempted = true;
           await liveMessage?.toolStart(name);
         },
         onToolFinish: async ({ name, result, success }) => {
-          if (name === "deploy_position") {
+          if (name === "deploy_position" || name === "deploy_rebound_position") {
             deployAttempted = true;
             deploySucceeded = Boolean(success && result?.success !== false && !result?.error && !result?.blocked);
           }
@@ -687,19 +1036,30 @@ IMPORTANT:
         },
       });
     screenReport = content;
+    for (const { pool } of passing) {
+      recordPoolAiAnalysis(pool.pool, {
+        pool_name: pool.name,
+        pool,
+        decision: deploySucceeded ? "deploy_attempted_or_opened" : "no_deploy",
+        reason: deployAttempted && !deploySucceeded ? "deploy attempted but did not succeed" : (deploySucceeded ? "deploy succeeded" : "AI decided no deploy or no successful deploy"),
+        summary: cleanScreeningReport(content).slice(0, 650),
+        model: config.llm.screeningModel,
+        maxAgeHours: AI_POOL_ANALYSIS_CACHE_HOURS,
+      });
+    }
     if (/⛔\s*NO DEPLOY/i.test(content)) {
       appendDecision({
         type: "no_deploy",
         actor: "SCREENER",
         summary: "LLM chose no deploy",
-        reason: stripThink(content).slice(0, 500),
+        reason: cleanScreeningReport(content).slice(0, 500),
       });
     } else if (!deploySucceeded) {
       appendDecision({
         type: "no_deploy",
         actor: "SCREENER",
         summary: deployAttempted ? "Deploy attempt did not succeed" : "No successful deploy in screening cycle",
-        reason: stripThink(content).slice(0, 500),
+        reason: cleanScreeningReport(content).slice(0, 500),
       });
     }
   } catch (error) {
@@ -709,12 +1069,150 @@ IMPORTANT:
     _screeningBusy = false;
     if (!silent && telegramEnabled()) {
       if (screenReport) {
-        if (liveMessage) await liveMessage.finalize(stripThink(screenReport)).catch(() => {});
-        else sendMarkdown(`🔍 **Siklus Screening**\n\n${stripThink(screenReport)}`).catch(() => { });
+        const prepared = prepareScreeningTelegramReport(screenReport);
+        if (!prepared.send) {
+          log("telegram_quiet", "Screening report not sent to Telegram");
+          if (liveMessage) await liveMessage.finalize("Siklus screening selesai. Detail dicatat di audit log.").catch(() => {});
+        } else {
+          const finalText = /Meridian/i.test(prepared.text)
+            ? prepared.text
+            : `🔍 **Siklus Screening**\n\n${prepared.text}`;
+          if (liveMessage) await liveMessage.finalize("Siklus screening selesai. Laporan dikirim terpisah.").catch(() => {});
+          sendMarkdown(finalText).catch(() => { });
+        }
       }
     }
   }
   return screenReport;
+}
+async function deployFastScannerSignal(signal) {
+  const candidate = signal?.candidate;
+  if (!candidate?.pool) return null;
+
+  const [positionsResult, wallet] = await Promise.all([
+    getMyPositions({ force: true }),
+    getWalletBalances(),
+  ]);
+  const logicalCount = config.dualSided?.enabled ? getLogicalPositionCount() : positionsResult.total_positions;
+  if (logicalCount >= config.risk.maxPositions) {
+    log("fast_scanner", `Deploy skipped for ${candidate.name}: max positions reached (${logicalCount}/${config.risk.maxPositions})`);
+    return null;
+  }
+
+  const isDryRun = process.env.DRY_RUN === "true";
+  const paperWallet = isDryRun && config.paper?.enabled !== false
+    ? getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1)
+    : null;
+  const mode = paperWallet ? "PAPER" : isDryRun ? "DRY RUN" : "LIVE";
+  const deployBalanceSol = paperWallet ? paperWallet.balance_sol : wallet.sol;
+  const deployAmount = computeDeployAmount(deployBalanceSol);
+  const minRequired = isDryRun
+    ? (config.management.minSolToOpen ?? config.management.deployAmountSol ?? 0)
+    : deployAmount + config.management.gasReserve;
+
+  if (deployBalanceSol < minRequired) {
+    log("fast_scanner", `Deploy skipped for ${candidate.name}: balance ${deployBalanceSol} SOL < required ${minRequired} SOL`);
+    return null;
+  }
+
+  const binsBelow = computeBinsBelow(candidate.volatility);
+  log("fast_scanner", `Deploy trigger accepted: ${candidate.name} | ${signal.reason} | amount=${deployAmount} SOL | bins=${binsBelow}`);
+
+  const result = await executeTool("deploy_position", {
+    pool_address: candidate.pool,
+    amount_y: deployAmount,
+    amount_x: 0,
+    strategy: config.strategy.strategy,
+    bins_below: binsBelow,
+    bins_above: 0,
+    pool_name: candidate.name,
+    base_mint: candidate.base?.mint || candidate.base_mint || null,
+    bin_step: candidate.bin_step,
+    base_fee: candidate.base_fee,
+    volatility: candidate.volatility,
+    fee_tvl_ratio: candidate.fee_active_tvl_ratio ?? candidate.fee_tvl_ratio,
+    organic_score: candidate.organic_score,
+    entry_tvl: candidate.tvl ?? candidate.active_tvl ?? null,
+    entry_volume: candidate.volume_window ?? candidate.volume ?? null,
+    entry_holders: candidate.holders ?? null,
+    _notify_source: "fast_scanner",
+  });
+
+  const success = result?.success !== false && !result?.error && !result?.blocked;
+  appendDecision({
+    type: success ? "deploy" : "no_deploy",
+    actor: "FAST_SCANNER",
+    pool: candidate.pool,
+    pool_name: candidate.name,
+    summary: success ? "Fast scanner triggered deploy" : "Fast scanner deploy blocked/failed",
+    reason: signal.reason,
+    metrics: {
+      signals: signal.signals,
+      volume5m_usd: signal.metrics?.volume5mUsd,
+      volume_ratio: signal.metrics?.volumeRatio,
+      swap_count: signal.metrics?.swapCount,
+      swap_ratio: signal.metrics?.swapRatio,
+      price_change_pct: signal.metrics?.priceChangePct,
+      deploy_amount_sol: deployAmount,
+      bins_below: binsBelow,
+      result_error: result?.error || result?.reason || null,
+    },
+  });
+
+  const outcomeReason = result?.error || result?.reason || null;
+  const isGuardBlock = typeof outcomeReason === "string" && outcomeReason.toLowerCase().includes("daily loss guard");
+  if (success) {
+    notifyFastScanner({
+      pair: candidate.name,
+      mode,
+      pool: candidate.pool,
+      signals: signal.signals,
+      metrics: signal.metrics,
+      candidate,
+      status: "deployed",
+      amountSol: deployAmount,
+      binsBelow,
+      strategy: config.strategy.strategy,
+      dualSided: !!(result?.group_id || result?.split),
+    }).catch(() => {});
+  } else if (!isGuardBlock) {
+    // Daily-loss-guard blocks are reported separately by the guard notification.
+    notifyFastScanner({
+      pair: candidate.name,
+      mode,
+      pool: candidate.pool,
+      signals: signal.signals,
+      metrics: signal.metrics,
+      candidate,
+      status: "blocked",
+      reason: outcomeReason,
+    }).catch(() => {});
+    log("fast_scanner_warn", `Deploy failed/blocked for ${candidate.name}: ${outcomeReason || "unknown"}`);
+  }
+  return result;
+}
+
+async function runFastScannerTick({ pnlBusy = false } = {}) {
+  if (!config.fastScanner?.enabled) return null;
+  if (_fastScannerBusy || _managementBusy || _screeningBusy || busy || pnlBusy) return null;
+  _fastScannerBusy = true;
+  timers.fastScannerLastRun = Date.now();
+  try {
+    const scan = await scanFastScannerWatchlist();
+    const trigger = scan?.triggered?.[0] || null;
+    if (!trigger) return scan;
+    if (config.fastScanner.autoDeploy === false) {
+      log("fast_scanner", `Trigger observed but autoDeploy=false: ${trigger.name} | ${trigger.reason}`);
+      return scan;
+    }
+    await deployFastScannerSignal(trigger);
+    return scan;
+  } catch (error) {
+    log("fast_scanner_error", `Tick failed: ${error.message}`);
+    return null;
+  } finally {
+    _fastScannerBusy = false;
+  }
 }
 
 export function startCronJobs() {
@@ -774,7 +1272,7 @@ Summarize the current portfolio health, total fees earned, and performance of al
         ) {
           schedulePeakConfirmation(p.position);
         }
-        const exit = updatePnlAndCheckExits(p.position, p, config.management);
+        const exit = updatePnlAndCheckExits(p.position, p, config.management, config.exitLogic);
         if (exit) {
           if (exit.action === "TRAILING_TP" && exit.needs_confirmation && shouldUsePnlRecheck()) {
             if (queueTrailingDropConfirmation(p.position, exit.peak_pnl_pct, exit.current_pnl_pct, config.management.trailingDropPct)) {
@@ -812,9 +1310,22 @@ Summarize the current portfolio health, total fees earned, and performance of al
     }
   }, pnlPollMs);
 
+  let fastScannerInterval = null;
+  if (config.fastScanner?.enabled) {
+    const fastScannerMs = Math.max(15, Number(config.fastScanner.pollIntervalSec ?? 30)) * 1000;
+    fastScannerInterval = setInterval(() => {
+      runFastScannerTick({ pnlBusy: _pnlPollBusy }).catch((e) => log("fast_scanner_error", `Interval failed: ${e.message}`));
+    }, fastScannerMs);
+    log(
+      "fast_scanner",
+      `Enabled - watchlist=${config.fastScanner.watchlistLimit}, poll=${Math.round(fastScannerMs / 1000)}s, window=${config.fastScanner.rollingWindowSec}s, autoDeploy=${config.fastScanner.autoDeploy !== false}`,
+    );
+  }
+
   _cronTasks = [mgmtTask, screenTask, healthTask, briefingTask, briefingWatchdog];
   // Store interval ref so stopCronJobs can clear it
   _cronTasks._pnlPollInterval = pnlPollInterval;
+  _cronTasks._fastScannerInterval = fastScannerInterval;
   log("cron", `Cycles started — management every ${config.schedule.managementIntervalMin}m, screening every ${config.schedule.screeningIntervalMin}m`);
 }
 
@@ -900,18 +1411,56 @@ function getDeterministicCloseRule(position, managementConfig) {
     return false;
   })();
 
+  // Phase 2A: minHoldMinutes guard - block all close rules except stop loss
+  const minHoldMinutes = managementConfig.minHoldMinutes ?? 0;
+  if (minHoldMinutes > 0 && (position.age_minutes ?? 0) < minHoldMinutes) {
+    if (!pnlSuspect && position.pnl_pct != null && position.pnl_pct <= managementConfig.stopLossPct) {
+      return { action: "CLOSE", rule: 1, reason: "stop loss" };
+    }
+    return null; // Hold — too young
+  }
+
   if (!pnlSuspect && position.pnl_pct != null && position.pnl_pct <= managementConfig.stopLossPct) {
     return { action: "CLOSE", rule: 1, reason: "stop loss" };
   }
   if (!pnlSuspect && position.pnl_pct != null && position.pnl_pct >= managementConfig.takeProfitPct) {
     return { action: "CLOSE", rule: 2, reason: "take profit" };
   }
+  // Phase 2B: Rule 3 with patience for profitable OOR-above positions
   if (
     position.active_bin != null &&
     position.upper_bin != null &&
     position.active_bin > position.upper_bin + managementConfig.outOfRangeBinsToClose
   ) {
-    return { action: "CLOSE", rule: 3, reason: "pumped far above range" };
+    if (!pnlSuspect && position.pnl_pct != null && position.pnl_pct > 0) {
+      const extraWait = managementConfig.oorProfitExtraWaitMinutes ?? 5;
+      if ((position.minutes_out_of_range ?? 0) < extraWait) return null;
+    }
+    return { action: "CLOSE", rule: 3, reason: `pumped far above range (waited ${position.minutes_out_of_range ?? 0}m)` };
+  }
+  if (
+    managementConfig.fastOorProfitExitEnabled &&
+    !pnlSuspect &&
+    position.active_bin != null &&
+    position.upper_bin != null &&
+    position.active_bin > position.upper_bin &&
+    position.pnl_pct != null &&
+    position.pnl_pct >= (managementConfig.fastOorProfitMinPnlPct ?? 0) &&
+    (position.minutes_out_of_range ?? 0) >= (managementConfig.fastOorProfitWaitMinutes ?? managementConfig.outOfRangeWaitMinutes)
+  ) {
+    return { action: "CLOSE", rule: "fast_oor_profit", reason: "fast OOR profit exit" };
+  }
+  if (
+    managementConfig.dumpOorEmergencyEnabled &&
+    !pnlSuspect &&
+    position.active_bin != null &&
+    position.lower_bin != null &&
+    position.active_bin < position.lower_bin &&
+    position.pnl_pct != null &&
+    position.pnl_pct <= (managementConfig.dumpOorMaxLossPct ?? managementConfig.stopLossPct) &&
+    (position.minutes_out_of_range ?? 0) >= (managementConfig.dumpOorWaitMinutes ?? 0)
+  ) {
+    return { action: "CLOSE", rule: "dump_oor_emergency", reason: "dump OOR emergency" };
   }
   if (
     position.active_bin != null &&
@@ -921,10 +1470,22 @@ function getDeterministicCloseRule(position, managementConfig) {
   ) {
     return { action: "CLOSE", rule: 4, reason: "OOR" };
   }
+  const currentFeePerTvl = Number(position.fee_per_tvl_24h);
+  const peakFeePerTvl = Number(tracked?.peak_fee_per_tvl_24h);
+  if (
+    managementConfig.feeDecayExitEnabled &&
+    Number.isFinite(currentFeePerTvl) &&
+    Number.isFinite(peakFeePerTvl) &&
+    peakFeePerTvl >= (managementConfig.feeDecayMinPeakFeePerTvl24h ?? managementConfig.minFeePerTvl24h ?? 0) &&
+    currentFeePerTvl <= peakFeePerTvl * (1 - ((managementConfig.feeDecayDropPct ?? 50) / 100)) &&
+    (position.age_minutes ?? 0) >= (managementConfig.feeDecayMinAgeMinutes ?? managementConfig.minAgeBeforeYieldCheck ?? 60)
+  ) {
+    return { action: "CLOSE", rule: "fee_decay", reason: "fee decay" };
+  }
   if (
     position.fee_per_tvl_24h != null &&
     position.fee_per_tvl_24h < managementConfig.minFeePerTvl24h &&
-    (position.age_minutes ?? 0) >= 60
+    (position.age_minutes ?? 0) >= (managementConfig.minAgeBeforeYieldCheck ?? 60)
   ) {
     return { action: "CLOSE", rule: 5, reason: "low yield" };
   }
@@ -947,6 +1508,7 @@ let _latestCandidatesAt = null;
 function setLatestCandidates(candidates = []) {
   _latestCandidates = Array.isArray(candidates) ? candidates : [];
   _latestCandidatesAt = new Date().toISOString();
+  setFastScannerWatchlist(_latestCandidates);
 }
 
 function getLatestCandidatesMeta() {
@@ -970,11 +1532,14 @@ function describeLatestCandidates(limit = 5) {
   return `📋 **Kandidat Terkini (${_latestCandidates.length})** — diperbarui ${age}\n\n${lines.join("\n\n")}`;
 }
 
-function formatWalletStatus(wallet, positions) {
-  const deployAmount = computeDeployAmount(wallet.sol);
+function formatWalletStatusLegacy(wallet, positions) {
+  const paperWallet = getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1);
+  const usePaperBalance = process.env.DRY_RUN === "true" && config.paper?.enabled !== false;
+  const deployAmount = computeDeployAmount(usePaperBalance ? paperWallet.balance_sol : wallet.sol);
   const hive = isHiveMindEnabled() ? "aktif" : "nonaktif";
   return [
     `💳 **Saldo Dompet:** ${wallet.sol} SOL (~$${wallet.sol_usd})`,
+    `🧪 **Saldo Paper:** ${paperWallet.balance_sol} SOL tersedia / ${paperWallet.deployed_sol} SOL deployed (Realized: ${paperWallet.realized_pnl_sol >= 0 ? "+" : ""}${paperWallet.realized_pnl_sol} SOL)`,
     `🏷️ **Harga SOL:** $${wallet.sol_price}`,
     `📂 **Posisi Terbuka:** ${positions.total_positions}/${config.risk.maxPositions}`,
     `🚀 **Alokasi Deploy Berikutnya:** ${deployAmount} SOL`,
@@ -983,11 +1548,63 @@ function formatWalletStatus(wallet, positions) {
   ].join("\n");
 }
 
+function formatWalletStatus(wallet, positions) {
+  const paperWallet = getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1);
+  const usePaperBalance = process.env.DRY_RUN === "true" && config.paper?.enabled !== false;
+  const deployBalance = usePaperBalance ? paperWallet.balance_sol : wallet.sol;
+  const deployAmount = computeDeployAmount(deployBalance);
+  const list = Array.isArray(positions?.positions) ? positions.positions : [];
+  const open = Number(positions?.total_positions ?? list.length) || 0;
+  const inRange = list.filter((p) => p.in_range).length;
+  const outRange = list.filter((p) => !p.in_range).length;
+  const maxPositions = Number(config.risk.maxPositions ?? 0) || 0;
+  const minOpen = Number(config.management.minSolToOpen ?? config.management.deployAmountSol ?? 0) || 0;
+  const mode = process.env.DRY_RUN === "true" ? "DRY RUN" : "LIVE";
+  const automation = cronStarted ? "Automation running" : "Automation paused";
+  const garamAutomation = cronStarted ? "RUNNING" : "PAUSED";
+  const garamReady = open >= maxPositions ? "FULL" : deployBalance < minOpen ? "LOW BAL" : "READY";
+  return [
+    "💎 **GARAM AGENT**",
+    `${mode} • ${garamAutomation} • ${garamReady}`,
+    "",
+    `Wallet: ${wallet.sol} SOL real • ${paperWallet.balance_sol} SOL paper`,
+    `Next deploy: ${deployAmount.toFixed(2)} SOL`,
+    "",
+    `Positions: ${open}/${maxPositions} open • ${inRange} in / ${outRange} out`,
+    `Config: Single Side SOL • Pump.fun • ${fmtCompactUsd(config.screening.minTvl)}/${fmtCompactUsd(config.screening.minVolume)} • Top10 ${config.screening.maxTop10Pct}%`,
+    "",
+    "Next: /pool • /screen",
+  ].join("\n");
+  const deployReady = open >= maxPositions
+    ? "Max posisi tercapai"
+    : deployBalance < minOpen
+      ? "Saldo kurang"
+      : "Siap screening";
+
+  return [
+    `🤖 **Meridian Status • ${mode}**`,
+    `🟢 Bot aktif • ${automation}`,
+    "",
+    "**Wallet**",
+    `Real: ${wallet.sol} SOL`,
+    `Paper: ${paperWallet.balance_sol} SOL available`,
+    `Deploy next: ${deployAmount} SOL`,
+    "",
+    "**Position**",
+    `Open: ${open}/${maxPositions}`,
+    `Range: ${inRange} in • ${outRange} out`,
+    `Status: ${deployReady}`,
+    "",
+    "Next: /pool atau /screen",
+  ].join("\n");
+}
+
 function formatConfigSnapshot() {
   return [
     "⚙️ **Konfigurasi Sistem Aktif**",
     "",
     `• **Strategi:** ${config.strategy.strategy} (Bins Below: ${config.strategy.minBinsBelow}-${config.strategy.maxBinsBelow}, Default: ${config.strategy.defaultBinsBelow})`,
+    `• **Paper Trading:** ${config.paper?.enabled ? "Aktif" : "Nonaktif"} (Learning weight: ${config.paper?.learningWeight ?? 0.35}, Require balance: ${config.paper?.requiresWalletBalance !== false ? "Ya" : "Tidak"})`,
     `• **Alokasi Deploy:** ${config.management.deployAmountSol} SOL (Gas Reserve: ${config.management.gasReserve} SOL, Maks Posisi: ${config.risk.maxPositions})`,
     `• **Batas Resiko:** SL ${config.management.stopLossPct}% / TP ${config.management.takeProfitPct}%`,
     `• **Trailing TP:** ${config.management.trailingTakeProfit ? "Aktif" : "Nonaktif"} (Trigger: ${config.management.trailingTriggerPct}%, Drop: ${config.management.trailingDropPct}%)`,
@@ -998,6 +1615,315 @@ function formatConfigSnapshot() {
     `• **Interval:** Kelola ${config.schedule.managementIntervalMin}m / Screening ${config.schedule.screeningIntervalMin}m`,
     `• **HiveMind:** ${isHiveMindEnabled() ? `Aktif (${config.hiveMind.agentId || "Tanpa ID"})` : "Nonaktif"}`,
   ].join("\n");
+}
+
+function shortAddress(value, chars = 8) {
+  const text = String(value || "");
+  if (text.length <= chars) return text || "?";
+  return `${text.slice(0, chars)}...`;
+}
+
+function fmtMoney(value, cur = "$", digits = 2) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return `${cur}?`;
+  return `${cur}${n.toFixed(digits)}`;
+}
+
+function fmtSignedMoney(value, cur = "$") {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return `${cur}?`;
+  const sign = n >= 0 ? "+" : "-";
+  return `${sign}${cur}${Math.abs(n).toFixed(2)}`;
+}
+
+function fmtSignedPct(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "?";
+  return `${n >= 0 ? "+" : ""}${n.toFixed(2)}%`;
+}
+
+function fmtCompactUsd(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "$?";
+  if (Math.abs(n) >= 1_000_000) return `$${(n / 1_000_000).toFixed(2)}M`;
+  if (Math.abs(n) >= 1_000) return `$${(n / 1_000).toFixed(1)}k`;
+  return `$${n.toFixed(0)}`;
+}
+
+function fmtMinutes(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return "?";
+  if (n < 60) return `${Math.max(0, Math.floor(n))}m`;
+  const hours = Math.floor(n / 60);
+  const minutes = Math.floor(n % 60);
+  return minutes > 0 ? `${hours}j ${minutes}m` : `${hours}j`;
+}
+
+function positionHealthLabel(position) {
+  if (!position.in_range) {
+    const minutes = Number(position.minutes_out_of_range || 0);
+    return `⚠️ Di luar range (${fmtMinutes(minutes)})`;
+  }
+  const feeTvl = Number(position.fee_per_tvl_24h);
+  if (Number.isFinite(feeTvl) && feeTvl < Number(config.management.minFeePerTvl24h ?? 0)) {
+    return "🟡 Dalam range, fee masih rendah";
+  }
+  return "🟢 Sehat, masih dalam range";
+}
+
+function positionActionHint(position) {
+  if (!position.in_range) {
+    const minutes = Number(position.minutes_out_of_range || 0);
+    const wait = Number(config.management.outOfRangeWaitMinutes ?? 0);
+    if (minutes >= wait) {
+      return `Aksi: sudah melewati batas OOR ${wait}m. Siap dievaluasi untuk close/rebalance.`;
+    }
+    return `Aksi: pantau dulu. Auto-check close setelah OOR mencapai ${wait}m.`;
+  }
+
+  const age = Number(position.age_minutes || 0);
+  const minAge = Number(config.management.minAgeBeforeYieldCheck ?? 0);
+  const feeTvl = Number(position.fee_per_tvl_24h);
+  const minFee = Number(config.management.minFeePerTvl24h ?? 0);
+  if (Number.isFinite(feeTvl) && feeTvl < minFee && age < minAge) {
+    return `Aksi: tunggu sampai umur ${minAge}m sebelum yield dinilai.`;
+  }
+  if (Number.isFinite(feeTvl) && feeTvl < minFee) {
+    return `Aksi: fee/TVL di bawah target ${minFee}%. Pantau untuk close jika tetap lemah.`;
+  }
+  return "Aksi: biarkan jalan dan kumpulkan fee.";
+}
+
+function getScreeningRejectTotal(stats = {}) {
+  return [
+    "discovery_rejected",
+    "blacklist_rejected",
+    "bot_basic_rejected",
+    "pvp_rejected",
+    "dev_rejected",
+    "indicator_rejected",
+    "quote_rejected",
+    "safety_rejected",
+  ].reduce((sum, key) => sum + (Number(stats[key]) || 0), 0);
+}
+
+function getScreeningRejectBreakdown(stats = {}) {
+  return [
+    ["Discovery", stats.discovery_rejected],
+    ["Blacklist", stats.blacklist_rejected],
+    ["Basic", stats.bot_basic_rejected],
+    ["PVP", stats.pvp_rejected],
+    ["Dev", stats.dev_rejected],
+    ["Indicator", stats.indicator_rejected],
+    ["Quote", stats.quote_rejected],
+    ["Safety", stats.safety_rejected],
+  ]
+    .filter(([, value]) => Number(value) > 0)
+    .map(([label, value]) => `${label} ${value}`)
+    .join(", ");
+}
+
+function formatPoolOverviewVerbose({ positionsResult, candidatesResult, candidatesError }) {
+  const positions = Array.isArray(positionsResult?.positions) ? positionsResult.positions : [];
+  const cur = config.management.solMode ? "◎" : "$";
+  const totalValue = positions.reduce((sum, p) => sum + (Number(p.total_value_usd) || 0), 0);
+  const totalPnl = positions.reduce((sum, p) => sum + (Number(p.pnl_usd) || 0), 0);
+  const totalFees = positions.reduce((sum, p) => sum + (Number(p.unclaimed_fees_usd) || 0), 0);
+  const paperCount = positions.filter((p) => p.paper).length;
+  const liveCount = positions.length - paperCount;
+
+  const lines = [
+    "🏊 **Ringkasan Pool Meridian**",
+    "",
+    `**Posisi aktif:** ${positions.length} (${paperCount} paper, ${liveCount} live)`,
+    `**Total nilai:** ${fmtMoney(totalValue, cur)} | **PnL:** ${fmtSignedMoney(totalPnl, cur)} | **Fee:** ${fmtMoney(totalFees, cur)}`,
+    "",
+    "**Posisi Dipantau**",
+  ];
+
+  if (positions.length === 0) {
+    lines.push("Belum ada posisi terbuka.");
+  } else {
+    for (const [index, p] of positions.entries()) {
+      const mode = p.paper ? "PAPER" : "LIVE";
+      const feeTvl = Number.isFinite(Number(p.fee_per_tvl_24h)) ? `${Number(p.fee_per_tvl_24h).toFixed(2)}%` : "?";
+      lines.push(
+        "",
+        `**${index + 1}. ${p.pair || "Pool"}** [${mode}]`,
+        `Status: ${positionHealthLabel(p)}`,
+        `Pool: \`${shortAddress(p.pool)}\``,
+        `Range: ${p.lower_bin ?? "?"} → ${p.upper_bin ?? "?"} | Aktif: ${p.active_bin ?? "?"}`,
+        `PnL: ${fmtSignedMoney(p.pnl_usd, cur)} (${fmtSignedPct(p.pnl_pct)}) | Fee: ${fmtMoney(p.unclaimed_fees_usd ?? 0, cur)}`,
+        `Fee/TVL 24j: ${feeTvl} | Umur: ${fmtMinutes(p.age_minutes)}`,
+        positionActionHint(p),
+      );
+    }
+  }
+
+  lines.push("", "**Radar Pool Baru**");
+
+  if (candidatesError) {
+    lines.push(`Screening kandidat belum bisa dibaca: ${candidatesError}`);
+  } else {
+    const candidates = Array.isArray(candidatesResult?.candidates) ? candidatesResult.candidates : [];
+    const stats = candidatesResult?.screening_stats || {};
+    const scanned = (Number(stats.api_returned) || 0) + (Number(stats.external_pools) || 0);
+    const finalCandidates = Number(stats.final_candidates ?? candidates.length) || 0;
+    const rejected = getScreeningRejectTotal(stats);
+    const breakdown = getScreeningRejectBreakdown(stats);
+
+    lines.push(
+      `Discan: ${scanned} | Lolos: ${finalCandidates} | Ditolak: ${rejected}`,
+      `External: ${Number(stats.external_signals || 0)} signal → ${Number(stats.external_pools || 0)} pool`,
+    );
+    if (breakdown) lines.push(`Alasan tolak: ${breakdown}`);
+
+    if (candidates.length === 0) {
+      const examples = Array.isArray(candidatesResult?.filtered_examples) ? candidatesResult.filtered_examples : [];
+      lines.push("Belum ada kandidat baru yang cukup kuat untuk dievaluasi deploy.");
+      if (examples.length > 0) {
+        lines.push("Contoh yang ditolak:");
+        for (const item of examples.slice(0, 2)) {
+          lines.push(`- ${item.name || "Pool"}: ${item.reason || "tidak lolos filter"}`);
+        }
+      }
+    } else {
+      lines.push("Kandidat terbaik saat ini:");
+      for (const [index, pool] of candidates.slice(0, 3).entries()) {
+        lines.push(
+          `${index + 1}. **${pool.name || "Pool"}** — Fee/TVL ${pool.fee_active_tvl_ratio ?? "?"}% | Vol ${fmtCompactUsd(pool.volume_window)} | TVL ${fmtCompactUsd(pool.tvl ?? pool.active_tvl)} | Organic ${pool.organic_score ?? "?"}`,
+        );
+      }
+    }
+  }
+
+  lines.push(
+    "",
+    "**Kesimpulan Agent**",
+    positions.some((p) => !p.in_range)
+      ? "Ada posisi di luar range, tetapi keputusan close tetap mengikuti batas waktu OOR dan filter yield."
+      : "Posisi yang ada masih layak dipantau. Tidak ada aksi manual wajib saat ini.",
+    "",
+    "Perintah cepat: `/pool <n>` detail posisi, `/close <n>` tutup posisi, `/screen` cari kandidat baru.",
+  );
+
+  return lines.join("\n");
+}
+
+function formatPoolOverview({ positionsResult, candidatesResult, candidatesError }) {
+  const positions = Array.isArray(positionsResult?.positions) ? positionsResult.positions : [];
+  const cur = config.management.solMode ? "◎" : "$";
+  const totalValue = positions.reduce((sum, p) => sum + (Number(p.total_value_usd) || 0), 0);
+  const totalPnl = positions.reduce((sum, p) => sum + (Number(p.pnl_usd) || 0), 0);
+  const paperCount = positions.filter((p) => p.paper).length;
+  const liveCount = positions.length - paperCount;
+  const inRange = positions.filter((p) => p.in_range).length;
+  const outRange = positions.length - inRange;
+
+  const lines = [
+    "🏊 **Meridian Pools**",
+    `${positions.length} open (${paperCount} paper, ${liveCount} live) • ${inRange} in / ${outRange} out`,
+    `Value: ${fmtMoney(totalValue, cur)} • PnL: ${fmtSignedMoney(totalPnl, cur)}`,
+    "",
+  ];
+
+  if (positions.length === 0) {
+    lines.push("No open position.");
+  } else {
+    for (const [index, p] of positions.entries()) {
+      const mode = p.paper ? "P" : "L";
+      const range = p.in_range ? "IN" : `OUT ${fmtMinutes(p.minutes_out_of_range)}`;
+      const feeTvl = Number.isFinite(Number(p.fee_per_tvl_24h)) ? `${Number(p.fee_per_tvl_24h).toFixed(2)}%` : "?";
+      lines.push(
+        `${index + 1}. **${p.pair || "Pool"}** [${mode}] • ${range}`,
+        `   ${fmtSignedMoney(p.pnl_usd, cur)} (${fmtSignedPct(p.pnl_pct)}) • Fee ${fmtMoney(p.unclaimed_fees_usd ?? 0, cur)} • F/TVL ${feeTvl}`,
+        `   Bin ${p.lower_bin ?? "?"}→${p.upper_bin ?? "?"} | Aktif ${p.active_bin ?? "?"} | ${fmtMinutes(p.age_minutes)}`,
+      );
+    }
+  }
+
+  lines.push("", "**Radar**");
+  if (candidatesError) {
+    lines.push(`Screening error: ${candidatesError}`);
+  } else {
+    const candidates = Array.isArray(candidatesResult?.candidates) ? candidatesResult.candidates : [];
+    const stats = candidatesResult?.screening_stats || {};
+    const scanned = (Number(stats.api_returned) || 0) + (Number(stats.external_pools) || 0);
+    const passed = Number(stats.final_candidates ?? candidates.length) || 0;
+    const rejected = getScreeningRejectTotal(stats);
+    lines.push(`Scan: ${scanned} • Lolos: ${passed} • Tolak: ${rejected}`);
+    if (candidates.length > 0) {
+      const top = candidates[0];
+      lines.push(`Top: ${top.name || "Pool"} • Fee/TVL ${top.fee_active_tvl_ratio ?? "?"}% • Vol ${fmtCompactUsd(top.volume_window)}`);
+    } else {
+      lines.push("Top: belum ada kandidat layak.");
+    }
+  }
+
+  const action = outRange > 0
+    ? "Next: cek `/pool <n>` untuk posisi OUT, atau `/close <n>` jika perlu."
+    : "Next: `/pool <n>` detail • `/screen` cari kandidat.";
+  lines.push("", action);
+
+  return lines.join("\n");
+}
+
+function meteoraPoolUrl(poolAddress) {
+  return poolAddress ? `https://app.meteora.ag/dlmm/${encodeURIComponent(poolAddress)}` : null;
+}
+
+function dexscreenerSolanaUrl(address) {
+  return address ? `https://dexscreener.com/solana/${encodeURIComponent(address)}` : null;
+}
+
+function buildPoolOverviewKeyboard({ positionsResult, candidatesResult }) {
+  const rows = [];
+  const positions = Array.isArray(positionsResult?.positions) ? positionsResult.positions : [];
+  for (const [index, pos] of positions.slice(0, 2).entries()) {
+    const url = meteoraPoolUrl(pos.pool);
+    if (url) rows.push([{ text: `Pool #${index + 1}`, url }]);
+  }
+
+  const candidates = Array.isArray(candidatesResult?.candidates) ? candidatesResult.candidates : [];
+  const top = candidates[0];
+  if (top) {
+    const row = [];
+    const poolUrl = meteoraPoolUrl(top.pool);
+    const tokenUrl = dexscreenerSolanaUrl(top.base?.mint);
+    if (poolUrl) row.push({ text: "Top Pool", url: poolUrl });
+    if (tokenUrl) row.push({ text: "Top Coin", url: tokenUrl });
+    if (row.length) rows.push(row);
+  }
+
+  return rows;
+}
+
+function buildPoolDetailKeyboard(pos) {
+  const row = [];
+  const poolUrl = meteoraPoolUrl(pos?.pool);
+  const tokenUrl = dexscreenerSolanaUrl(pos?.base_mint);
+  if (poolUrl) row.push({ text: "Open Pool", url: poolUrl });
+  if (tokenUrl) row.push({ text: "Open Coin", url: tokenUrl });
+  return row.length ? [row] : [];
+}
+
+function formatPoolDetailCompact(pos, index) {
+  const cur = config.management.solMode ? "◎" : "$";
+  const mode = pos.paper ? "PAPER" : "LIVE";
+  const rangeStatus = pos.in_range ? "IN RANGE" : `OUT ${fmtMinutes(pos.minutes_out_of_range)}`;
+  const feeTvl = Number.isFinite(Number(pos.fee_per_tvl_24h)) ? `${Number(pos.fee_per_tvl_24h).toFixed(2)}%` : "?";
+  return [
+    `🔎 **Pool #${index + 1} • ${pos.pair}** [${mode}]`,
+    `${rangeStatus} • ${fmtMinutes(pos.age_minutes)} • Fee/TVL ${feeTvl}`,
+    "",
+    `Value: ${fmtMoney(pos.total_value_usd ?? 0, cur)} • PnL: ${fmtSignedMoney(pos.pnl_usd, cur)} (${fmtSignedPct(pos.pnl_pct)})`,
+    `Fee: ${fmtMoney(pos.unclaimed_fees_usd ?? 0, cur)}`,
+    `Range: ${pos.lower_bin ?? "?"} → ${pos.upper_bin ?? "?"} | Aktif: ${pos.active_bin ?? "?"}`,
+    `Pool: \`${shortAddress(pos.pool, 10)}\` • Pos: \`${shortAddress(pos.position, 10)}\``,
+    pos.instruction ? `Note: "${escapeHTML(pos.instruction)}"` : null,
+    "",
+    pos.in_range ? "Next: monitor / close only if yield weak." : "Next: monitor OOR timer atau `/close <n>` jika perlu.",
+  ].filter(Boolean).join("\n");
 }
 
 function parseConfigValue(raw) {
@@ -1254,7 +2180,7 @@ async function applySettingsMenuCallback(msg) {
   await showSettingsMenu({ messageId: msg.messageId, page });
 }
 
-function formatHelpText() {
+function formatHelpTextLegacy() {
   return [
     "🤖 **Panduan Perintah Meridian Bot**",
     "",
@@ -1285,6 +2211,50 @@ function formatHelpText() {
     "• /pause — Menangguhkan siklus otomatis",
     "• /resume — Menjalankan kembali siklus otomatis",
     "• /stop — Mematikan bot/agen secara aman",
+  ].join("\n");
+}
+
+function formatHelpText({ advanced = false } = {}) {
+  if (advanced) {
+    return [
+      "**Meridian Bot - Advanced Commands**",
+      "",
+      "Command ini disembunyikan dari menu utama agar daily operation tetap simpel.",
+      "",
+      "**Legacy aliases:**",
+      "- `/wallet` -> sama dengan `/status`",
+      "- `/positions` -> sama dengan `/pool`",
+      "- `/menu` / `/configmenu` -> sama dengan `/settings`",
+      "",
+      "**Expert tools:**",
+      "- `/config` - snapshot konfigurasi aktif",
+      "- `/candidates` - tampilkan kandidat cached tanpa refresh",
+      "- `/set <n> <instruksi>` - catatan khusus untuk posisi",
+      "- `/setcfg <key> <value>` - update config langsung",
+      "- `/hive` - status HiveMind",
+      "- `/hive pull` - sync HiveMind manual",
+      "- `/closeall confirm` - tutup semua posisi dengan konfirmasi eksplisit",
+      "",
+      "`/stop` dimatikan dari Telegram. Gunakan PM2/terminal untuk shutdown bot.",
+    ].join("\n");
+  }
+
+  return [
+    "**Meridian Bot - Command Guide**",
+    "",
+    "**Daily commands:**",
+    "- `/status` - dashboard saldo, paper wallet, posisi, dan mode bot",
+    "- `/pool` - overview posisi aktif + pool radar",
+    "- `/pool <n>` - detail posisi tertentu",
+    "- `/screen` - refresh kandidat pool dan tampilkan hasil screening",
+    "- `/deploy <n>` - buka posisi dari kandidat hasil `/screen`",
+    "- `/close <n>` - tutup satu posisi",
+    "- `/settings` - menu tombol konfigurasi umum",
+    "- `/briefing` - laporan 24 jam terakhir",
+    "- `/pause` - pause siklus otomatis",
+    "- `/resume` - jalankan lagi siklus otomatis",
+    "",
+    "Gunakan `/help advanced` untuk command expert/legacy yang sengaja disembunyikan.",
   ].join("\n");
 }
 
@@ -1339,7 +2309,11 @@ async function deployLatestCandidate(index) {
       throw new Error(`NO DEPLOY: only cached candidate ${candidate.name} is not worth deploying — ${skipReason}`);
     }
   }
-  const deployAmount = computeDeployAmount((await getWalletBalances()).sol);
+  const wallet = await getWalletBalances();
+  const paperWallet = process.env.DRY_RUN === "true" && config.paper?.enabled !== false
+    ? getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1)
+    : null;
+  const deployAmount = computeDeployAmount(paperWallet ? paperWallet.balance_sol : wallet.sol);
   const binsBelow = computeBinsBelow(candidate.volatility);
   const result = await executeTool("deploy_position", {
     pool_address: candidate.pool,
@@ -1354,7 +2328,9 @@ async function deployLatestCandidate(index) {
     volatility: candidate.volatility,
     fee_tvl_ratio: candidate.fee_active_tvl_ratio ?? candidate.fee_tvl_ratio,
     organic_score: candidate.organic_score,
-    initial_value_usd: candidate.tvl ?? candidate.active_tvl ?? null,
+    entry_tvl: candidate.tvl ?? candidate.active_tvl ?? null,
+    entry_volume: candidate.volume_window ?? candidate.volume ?? null,
+    entry_holders: candidate.holders ?? null,
   });
   if (result?.success === false || result?.error) {
     throw new Error(result.error || "Deploy failed");
@@ -1385,8 +2361,10 @@ async function drainTelegramQueue() {
 }
 
 async function telegramHandler(msg) {
-  const text = msg?.text?.trim();
+  let text = msg?.text?.trim();
   if (!text) return;
+  if (text === "/wallet") text = "/status";
+  if (text === "/positions") text = "/pool";
   if (msg?.isCallback && text.startsWith("cfg:")) {
     try {
       await applySettingsMenuCallback(msg);
@@ -1429,15 +2407,15 @@ async function telegramHandler(msg) {
     return;
   }
 
-  if (text === "/help") {
-    await sendMarkdown(formatHelpText()).catch(() => {});
+  if (text === "/help" || text === "/help advanced") {
+    await sendMarkdown(formatHelpText({ advanced: text === "/help advanced" })).catch(() => {});
     return;
   }
 
-  if (text === "/wallet" || text === "/status") {
+  if (text === "/status") {
     try {
       const [wallet, positions] = await Promise.all([getWalletBalances(), getMyPositions({ force: true })]);
-      const suffix = text === "/status" && positions.total_positions
+      const suffix = false && text === "/status" && positions.total_positions
         ? `\n\n💡 Gunakan /positions untuk melihat daftar posisi dengan nomor.`
         : "";
       await sendMarkdown(`${formatWalletStatus(wallet, positions)}${suffix}`).catch(() => {});
@@ -1463,7 +2441,8 @@ async function telegramHandler(msg) {
         const feesVal = (p.unclaimed_fees_usd ?? 0).toFixed(2);
         const age = p.age_minutes != null ? `${p.age_minutes}m` : "?";
         const rangeStatus = p.in_range ? "🟢 In Range" : "⚠️ Out of Range";
-        return `${i + 1}. **${p.pair}**\n` +
+        const mode = p.paper ? " [PAPER]" : "";
+        return `${i + 1}. **${p.pair}${mode}**\n` +
                `   • Nilai: ${cur}${p.total_value_usd.toFixed(2)}\n` +
                `   • PnL: ${pnlSign}${cur}${pnlUsdVal} (${pnlSign}${p.pnl_pct.toFixed(2)}%)\n` +
                `   • Fee Terkumpul: ${cur}${feesVal}\n` +
@@ -1480,6 +2459,31 @@ async function telegramHandler(msg) {
     return;
   }
 
+  if (text === "/pool") {
+    try {
+      const [positionsSettled, candidatesSettled] = await Promise.allSettled([
+        getMyPositions({ force: true }),
+        getTopCandidates({ limit: 3 }),
+      ]);
+      const positionsResult = positionsSettled.status === "fulfilled"
+        ? positionsSettled.value
+        : { positions: [], total_positions: 0 };
+      const candidatesResult = candidatesSettled.status === "fulfilled" ? candidatesSettled.value : null;
+      const candidatesError = candidatesSettled.status === "rejected" ? candidatesSettled.reason?.message || String(candidatesSettled.reason) : null;
+      if (candidatesResult?.candidates) setLatestCandidates(candidatesResult.candidates);
+      const overviewText = formatPoolOverview({ positionsResult, candidatesResult, candidatesError });
+      const keyboard = buildPoolOverviewKeyboard({ positionsResult, candidatesResult });
+      if (keyboard.length > 0) {
+        await sendMessageWithButtons(overviewText, keyboard).catch(() => {});
+      } else {
+        await sendMarkdown(overviewText).catch(() => {});
+      }
+    } catch (e) {
+      await sendMarkdown(`âŒ **Kesalahan:** \`${escapeHTML(e.message)}\``).catch(() => {});
+    }
+    return;
+  }
+
   const poolMatch = text.match(/^\/pool\s+(\d+)$/i);
   if (poolMatch) {
     try {
@@ -1489,9 +2493,19 @@ async function telegramHandler(msg) {
       const pos = positions[idx];
       const cur = config.management.solMode ? "◎" : "$";
       const pnlSign = (pos.pnl_pct ?? 0) >= 0 ? "+" : "";
+      const modeLine = pos.paper ? "- **Mode:** PAPER / simulasi dry-run" : null;
+      const detailText = formatPoolDetailCompact(pos, idx);
+      const keyboard = buildPoolDetailKeyboard(pos);
+      if (keyboard.length > 0) {
+        await sendMessageWithButtons(detailText, keyboard);
+      } else {
+        await sendMarkdown(detailText);
+      }
+      return;
       await sendMarkdown([
         `🔍 **Detail Posisi #${idx + 1}: ${pos.pair}**`,
         "",
+        modeLine,
         `• **Alamat Pool:** \`${pos.pool}\``,
         `• **Alamat Posisi:** \`${pos.position}\``,
         `• **Rentang Bin:** ${pos.lower_bin} → ${pos.upper_bin} (Bin Aktif: ${pos.active_bin})`,
@@ -1520,12 +2534,16 @@ async function telegramHandler(msg) {
       const cur = config.management.solMode ? "◎" : "$";
       if (result.success) {
         const closeTxs = result.close_txs?.length ? result.close_txs : result.txs;
+        const closeTxLabel = result.paper ? "PAPER close (tidak ada transaksi)" : `\`${closeTxs?.[0] || "n/a"}\``;
         const claimNote = result.claim_txs?.length ? `\n• **Transaksi Klaim Fee:** \`${result.claim_txs.join(", ")}\`` : "";
+        const paperWalletNote = result.paper && result.paper_wallet
+          ? `\n🧪 **Saldo Paper:** ${result.paper_wallet.balance_sol} SOL tersedia / ${result.paper_wallet.deployed_sol} SOL deployed`
+          : "";
         await sendMarkdown(
           `🔒 **Posisi Berhasil Ditutup**\n\n` +
           `📌 **Pasangan:** ${pos.pair}\n` +
           `📈 **PnL Akhir:** ${cur}${result.pnl_usd?.toFixed(2) ?? "?"} (${(result.pnl_pct ?? 0).toFixed(2)}%)\n` +
-          `⛓️ **Transaksi Tutup:** \`${closeTxs?.[0] || "n/a"}\`${claimNote}`
+          `⛓️ **Transaksi Tutup:** ${closeTxLabel}${claimNote}${paperWalletNote}`
         );
       } else {
         await sendMarkdown(`❌ **Gagal menutup posisi:** \`${result.error || JSON.stringify(result)}\``);
@@ -1535,6 +2553,16 @@ async function telegramHandler(msg) {
   }
 
   if (text === "/closeall") {
+    await sendMarkdown([
+      "**Konfirmasi Diperlukan**",
+      "",
+      "`/closeall` tidak langsung dieksekusi agar tidak menutup semua posisi tanpa sengaja.",
+      "Kirim `/closeall confirm` kalau benar-benar ingin menutup semua posisi aktif.",
+    ].join("\n")).catch(() => {});
+    return;
+  }
+
+  if (text === "/closeall confirm") {
     try {
       const { positions } = await getMyPositions({ force: true });
       if (!positions.length) { await sendMarkdown("📭 **Tidak ada posisi terbuka saat ini.**"); return; }
@@ -1643,6 +2671,16 @@ async function telegramHandler(msg) {
     } else {
       await sendMarkdown("⚠️ **Siklus otomatis sudah berjalan.**").catch(() => {});
     }
+    return;
+  }
+
+  if (text === "/stop") {
+    await sendMarkdown([
+      "**Command Dinonaktifkan**",
+      "",
+      "`/stop` tidak tersedia dari Telegram agar bot tidak mati karena salah klik.",
+      "Gunakan PM2/terminal untuk shutdown: `pm2 stop meridian`.",
+    ].join("\n")).catch(() => {});
     return;
   }
 
@@ -1791,6 +2829,11 @@ if (isMain && isTTY) {
 `);
 
   console.log("Fetching wallet and top pool candidates...\n");
+  log("startup", "Initial data pull | wallet=Solana RPC + Jupiter pricing | positions=RPC PnL path + Meteora portfolio fallback + paper state | candidates=Meteora Pool Discovery + external sources + Jupiter audit + Rugcheck/RPC safety");
+  log(
+    "startup",
+    `Screening config | timeframe=${config.screening.timeframe} category=${config.screening.category} migratedPumpfun=${config.screening.migratedPumpfunMode ? "on" : "off"} externalMode=${config.screeningSources?.externalSourceMode || "merge"} dryRun=${process.env.DRY_RUN === "true"}`,
+  );
 
   busy = true;
   try {

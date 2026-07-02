@@ -2,6 +2,8 @@ import { discoverPools, getPoolDetail, getTopCandidates } from "./screening.js";
 import {
   getActiveBin,
   deployPosition,
+  deployDualSided,
+  deployReboundPosition,
   getMyPositions,
   getWalletPositions,
   getPositionPnl,
@@ -12,7 +14,7 @@ import {
 import { getWalletBalances, swapToken } from "./wallet.js";
 import { studyTopLPers } from "./study.js";
 import { addLesson, clearAllLessons, clearPerformance, removeLessonsByKeyword, getPerformanceHistory, pinLesson, unpinLesson, listLessons } from "../lessons.js";
-import { setPositionInstruction } from "../state.js";
+import { setPositionInstruction, getPaperWalletSummary, getDualGroupSiblings, getTrackedPosition } from "../state.js";
 
 import { getPoolMemory, addPoolNote } from "../pool-memory.js";
 import { addStrategy, listStrategies, getStrategy, setActiveStrategy, removeStrategy } from "../strategy-library.js";
@@ -40,11 +42,35 @@ const TIMEFRAME_MINUTES = {
   "24h": 1440,
 };
 import { log, logAction } from "../logger.js";
-import { notifyDeploy, notifyClose, notifySwap } from "../telegram.js";
+import { notifyDeploy, notifyClose, notifySwap, notifyClaim, notifyDailyLossGuard } from "../telegram.js";
 
 function numberOrNull(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
+}
+
+function evaluateDailyLossGuard() {
+  if (!config.risk.dailyLossGuardEnabled) return { pass: true };
+
+  const hours = Math.max(1, Number(config.risk.dailyLossGuardLookbackHours ?? 24));
+  const minClosed = Math.max(1, Number(config.risk.dailyLossGuardMinClosedPositions ?? 2));
+  const limitPct = Math.abs(Number(config.risk.dailyLossLimitPct ?? 15));
+  if (!Number.isFinite(limitPct) || limitPct <= 0) return { pass: true };
+
+  const history = getPerformanceHistory({ hours, limit: 200 });
+  const positions = Array.isArray(history.positions) ? history.positions : [];
+  if (positions.length < minClosed) return { pass: true };
+
+  const closedPnlPct = positions.reduce((sum, p) => sum + (Number(p.pnl_pct) || 0), 0);
+  if (closedPnlPct <= -limitPct) {
+    notifyDailyLossGuard({ lossPct: closedPnlPct, limitPct, closes: positions.length, hours }).catch(() => {});
+    return {
+      pass: false,
+      reason: `Daily loss guard: closed PnL sum ${closedPnlPct.toFixed(2)}% over ${positions.length} close(s) in ${hours}h is below -${limitPct}%. Pause deploys.`,
+    };
+  }
+
+  return { pass: true };
 }
 
 function getVolatilityTimeframe(sourceTimeframe) {
@@ -93,6 +119,75 @@ async function validateDeployPoolThresholds(args) {
   }
 
   const tvl = poolDetailTvl(detail);
+  const s = config.screening || {};
+  if (detail?.base_token_has_critical_warnings === true) {
+    return { pass: false, reason: "Pool base token has critical warnings." };
+  }
+  if (detail?.quote_token_has_critical_warnings === true) {
+    return { pass: false, reason: "Pool quote token has critical warnings." };
+  }
+  if (s.excludeHighSupplyConcentration && detail?.base_token_has_high_supply_concentration === true) {
+    return { pass: false, reason: "Pool base token has high supply concentration." };
+  }
+  if (detail?.base_token_has_high_single_ownership === true) {
+    return { pass: false, reason: "Pool base token has high single ownership." };
+  }
+  if (detail?.pool_type && detail.pool_type !== "dlmm") {
+    return { pass: false, reason: `Pool type ${detail.pool_type} is not dlmm.` };
+  }
+
+  const volume = numberOrNull(detail?.volume);
+  const minVolume = numberOrNull(s.minVolume);
+  if (minVolume != null && minVolume > 0 && (volume == null || volume < minVolume)) {
+    return {
+      pass: false,
+      reason: `Pool volume $${volume ?? "unknown"} is below configured minVolume $${minVolume}.`,
+    };
+  }
+
+  const holders = numberOrNull(detail?.base_token_holders ?? detail?.token_x?.holders);
+  const minHolders = numberOrNull(s.minHolders);
+  if (minHolders != null && minHolders > 0 && (holders == null || holders < minHolders)) {
+    return {
+      pass: false,
+      reason: `Pool holders ${holders ?? "unknown"} is below configured minHolders ${minHolders}.`,
+    };
+  }
+
+  const mcap = numberOrNull(detail?.token_x?.market_cap ?? detail?.base_token_market_cap);
+  const minMcap = numberOrNull(s.minMcap);
+  const maxMcap = numberOrNull(s.maxMcap);
+  if (minMcap != null && minMcap > 0 && (mcap == null || mcap < minMcap)) {
+    return {
+      pass: false,
+      reason: `Pool market cap $${mcap ?? "unknown"} is below configured minMcap $${minMcap}.`,
+    };
+  }
+  if (maxMcap != null && maxMcap > 0 && mcap != null && mcap > maxMcap) {
+    return {
+      pass: false,
+      reason: `Pool market cap $${mcap} is above configured maxMcap $${maxMcap}.`,
+    };
+  }
+
+  const baseOrganic = numberOrNull(detail?.token_x?.organic_score ?? detail?.base_token_organic_score);
+  const minOrganic = numberOrNull(s.minOrganic);
+  if (minOrganic != null && minOrganic > 0 && (baseOrganic == null || baseOrganic < minOrganic)) {
+    return {
+      pass: false,
+      reason: `Pool base organic ${baseOrganic ?? "unknown"} is below configured minOrganic ${minOrganic}.`,
+    };
+  }
+
+  const quoteOrganic = numberOrNull(detail?.token_y?.organic_score ?? detail?.quote_token_organic_score);
+  const minQuoteOrganic = numberOrNull(s.minQuoteOrganic);
+  if (minQuoteOrganic != null && minQuoteOrganic > 0 && (quoteOrganic == null || quoteOrganic < minQuoteOrganic)) {
+    return {
+      pass: false,
+      reason: `Pool quote organic ${quoteOrganic ?? "unknown"} is below configured minQuoteOrganic ${minQuoteOrganic}.`,
+    };
+  }
+
   const minTvl = numberOrNull(config.screening.minTvl);
   const maxTvl = numberOrNull(config.screening.maxTvl);
   if (tvl == null) {
@@ -165,11 +260,14 @@ async function validateDeployPoolThresholds(args) {
   }
 
   const baseMint = detail?.token_x?.address || detail?.base_token_address || null;
+  const poolCreatedAt = numberOrNull(detail?.pool_created_at);
   const entryMarketData = {
     entry_mcap: numberOrNull(detail?.token_x?.market_cap ?? detail?.base_token_market_cap),
     entry_tvl: tvl,
     entry_volume: numberOrNull(detail?.volume),
     entry_holders: numberOrNull(detail?.base_token_holders ?? detail?.token_x?.holders),
+    organic_score: numberOrNull(detail?.token_x?.organic_score ?? detail?.base_token_organic_score),
+    migration_age_hours: poolCreatedAt != null ? (Date.now() - poolCreatedAt) / 3_600_000 : null,
   };
 
   return { pass: true, entryMarketData };
@@ -216,6 +314,22 @@ function normalizeConfigValue(key, value) {
     "solMode",
     "darwinEnabled",
     "lpAgentRelayEnabled",
+    "autoTuneEnabled",
+    "autoTuneRecordSuggestions",
+    "learningAiEnabled",
+    "paperTradingEnabled",
+    "paperRequiresWalletBalance",
+    "birdeyeTrendingEnabled",
+    "dexscreenerBoostsEnabled",
+    "fastScannerEnabled",
+    "fastScannerAutoDeploy",
+    "fastScannerRequireVolumeSpike",
+    "rsiMacdExitEnabled",
+    "rsiMacdUseMacd",
+    "rsiMacdRequirePriorDrawdown",
+    "safetyExitEnabled",
+    "safetyExitConservativeModeOnly",
+    "safetyExitConservativeMode",
   ]);
   const arrayKeys = new Set(["allowedLaunchpads", "blockedLaunchpads"]);
   const stringKeys = new Set([
@@ -236,6 +350,15 @@ function normalizeConfigValue(key, value) {
     "pnlRpcUrl",
     "gmgnFeeSource",
     "gmgnApiKey",
+    "autoTuneMode",
+    "learningAiBaseUrl",
+    "learningAiApiKey",
+    "learningAiModel",
+    "paperLearningWeight",
+    "externalSourceMode",
+    "birdeyeApiKey",
+    "fastScannerTimeframe",
+    "fastScannerWatchlistCategory",
   ]);
   if (value === null) return null;
   if (booleanKeys.has(key)) return coerceBoolean(value, key);
@@ -252,6 +375,7 @@ const toolMap = {
   get_position_pnl: getPositionPnl,
   get_active_bin: getActiveBin,
   deploy_position: deployPosition,
+  deploy_rebound_position: deployReboundPosition,
   get_my_positions: getMyPositions,
   get_wallet_positions: getWalletPositions,
   search_pools: searchPools,
@@ -369,12 +493,34 @@ const toolMap = {
       blockedLaunchpads: ["screening", "blockedLaunchpads"],
       minTokenAgeHours: ["screening", "minTokenAgeHours"],
       maxTokenAgeHours: ["screening", "maxTokenAgeHours"],
+      migratedPumpfunMode: ["screening", "migratedPumpfunMode"],
+      migratedPumpfunMaxMigrationAgeHours: ["screening", "migratedPumpfunMaxMigrationAgeHours"],
+      migratedPumpfunMinMigrationAgeMinutes: ["screening", "migratedPumpfunMinMigrationAgeMinutes"],
+      migratedPumpfunUseTokenAgeFallback: ["screening", "migratedPumpfunUseTokenAgeFallback"],
+      externalSourceMode: ["screeningSources", "externalSourceMode", ["externalSourceMode"]],
+      externalResolveLimit: ["screeningSources", "externalResolveLimit", ["externalResolveLimit"]],
+      externalPoolMinTvl: ["screeningSources", "externalPoolMinTvl", ["externalPoolMinTvl"]],
+      birdeyeTrendingEnabled: ["screeningSources", "birdeyeTrendingEnabled", ["birdeyeTrendingEnabled"]],
+      birdeyeApiKey: ["screeningSources", "birdeyeApiKey", ["birdeyeApiKey"]],
+      birdeyeTrendingLimit: ["screeningSources", "birdeyeTrendingLimit", ["birdeyeTrendingLimit"]],
+      dexscreenerBoostsEnabled: ["screeningSources", "dexscreenerBoostsEnabled", ["dexscreenerBoostsEnabled"]],
+      dexscreenerBoostsLimit: ["screeningSources", "dexscreenerBoostsLimit", ["dexscreenerBoostsLimit"]],
       minFeePerTvl24h: ["management", "minFeePerTvl24h"],
       // management
       minClaimAmount: ["management", "minClaimAmount"],
       autoSwapAfterClaim: ["management", "autoSwapAfterClaim"],
       outOfRangeBinsToClose: ["management", "outOfRangeBinsToClose"],
       outOfRangeWaitMinutes: ["management", "outOfRangeWaitMinutes"],
+      fastOorProfitExitEnabled: ["management", "fastOorProfitExitEnabled"],
+      fastOorProfitWaitMinutes: ["management", "fastOorProfitWaitMinutes"],
+      fastOorProfitMinPnlPct: ["management", "fastOorProfitMinPnlPct"],
+      dumpOorEmergencyEnabled: ["management", "dumpOorEmergencyEnabled"],
+      dumpOorWaitMinutes: ["management", "dumpOorWaitMinutes"],
+      dumpOorMaxLossPct: ["management", "dumpOorMaxLossPct"],
+      feeDecayExitEnabled: ["management", "feeDecayExitEnabled"],
+      feeDecayMinAgeMinutes: ["management", "feeDecayMinAgeMinutes"],
+      feeDecayDropPct: ["management", "feeDecayDropPct"],
+      feeDecayMinPeakFeePerTvl24h: ["management", "feeDecayMinPeakFeePerTvl24h"],
       oorCooldownTriggerCount: ["management", "oorCooldownTriggerCount"],
       oorCooldownHours: ["management", "oorCooldownHours"],
       repeatDeployCooldownEnabled: ["management", "repeatDeployCooldownEnabled"],
@@ -389,6 +535,8 @@ const toolMap = {
       trailingTakeProfit: ["management", "trailingTakeProfit"],
       trailingTriggerPct: ["management", "trailingTriggerPct"],
       trailingDropPct: ["management", "trailingDropPct"],
+      minHoldMinutes: ["management", "minHoldMinutes"],
+      oorProfitExtraWaitMinutes: ["management", "oorProfitExtraWaitMinutes"],
       pnlSanityMaxDiffPct: ["management", "pnlSanityMaxDiffPct"],
       solMode: ["management", "solMode"],
       minSolToOpen: ["management", "minSolToOpen"],
@@ -399,10 +547,58 @@ const toolMap = {
       // risk
       maxPositions: ["risk", "maxPositions"],
       maxDeployAmount: ["risk", "maxDeployAmount"],
+      dailyLossGuardEnabled: ["risk", "dailyLossGuardEnabled"],
+      dailyLossLimitPct: ["risk", "dailyLossLimitPct"],
+      dailyLossGuardLookbackHours: ["risk", "dailyLossGuardLookbackHours"],
+      dailyLossGuardMinClosedPositions: ["risk", "dailyLossGuardMinClosedPositions"],
       // schedule
       managementIntervalMin: ["schedule", "managementIntervalMin"],
       screeningIntervalMin: ["schedule", "screeningIntervalMin"],
       healthCheckIntervalMin: ["schedule", "healthCheckIntervalMin"],
+      // fast scanner
+      fastScannerEnabled: ["fastScanner", "enabled", ["fastScannerEnabled"]],
+      fastScannerAutoDeploy: ["fastScanner", "autoDeploy", ["fastScannerAutoDeploy"]],
+      fastScannerTimeframe: ["fastScanner", "timeframe", ["fastScannerTimeframe"]],
+      fastScannerPollIntervalSec: ["fastScanner", "pollIntervalSec", ["fastScannerPollIntervalSec"]],
+      fastScannerWatchlistLimit: ["fastScanner", "watchlistLimit", ["fastScannerWatchlistLimit"]],
+      fastScannerCandidateLimit: ["fastScanner", "candidateLimit", ["fastScannerCandidateLimit"]],
+      fastScannerWatchlistRefreshMin: ["fastScanner", "watchlistRefreshMin", ["fastScannerWatchlistRefreshMin"]],
+      fastScannerWatchlistCategory: ["fastScanner", "watchlistCategory", ["fastScannerWatchlistCategory"]],
+      fastScannerWatchlistMinTvl: ["fastScanner", "watchlistMinTvl", ["fastScannerWatchlistMinTvl"]],
+      fastScannerWatchlistMaxTvl: ["fastScanner", "watchlistMaxTvl", ["fastScannerWatchlistMaxTvl"]],
+      fastScannerWatchlistMinVolume: ["fastScanner", "watchlistMinVolume", ["fastScannerWatchlistMinVolume"]],
+      fastScannerWatchlistMinOrganic: ["fastScanner", "watchlistMinOrganic", ["fastScannerWatchlistMinOrganic"]],
+      fastScannerWatchlistMinQuoteOrganic: ["fastScanner", "watchlistMinQuoteOrganic", ["fastScannerWatchlistMinQuoteOrganic"]],
+      fastScannerWatchlistMinHolders: ["fastScanner", "watchlistMinHolders", ["fastScannerWatchlistMinHolders"]],
+      fastScannerWatchlistMinMcap: ["fastScanner", "watchlistMinMcap", ["fastScannerWatchlistMinMcap"]],
+      fastScannerWatchlistMaxMcap: ["fastScanner", "watchlistMaxMcap", ["fastScannerWatchlistMaxMcap"]],
+      fastScannerWatchlistMinBinStep: ["fastScanner", "watchlistMinBinStep", ["fastScannerWatchlistMinBinStep"]],
+      fastScannerWatchlistMaxBinStep: ["fastScanner", "watchlistMaxBinStep", ["fastScannerWatchlistMaxBinStep"]],
+      fastScannerWatchlistMinFeeActiveTvlRatio: ["fastScanner", "watchlistMinFeeActiveTvlRatio", ["fastScannerWatchlistMinFeeActiveTvlRatio"]],
+      fastScannerRollingWindowSec: ["fastScanner", "rollingWindowSec", ["fastScannerRollingWindowSec"]],
+      fastScannerMaxConcurrentRequests: ["fastScanner", "maxConcurrentRequests", ["fastScannerMaxConcurrentRequests"]],
+      fastScannerMinSamples: ["fastScanner", "minSamples", ["fastScannerMinSamples"]],
+      fastScannerMinVolume5mUsd: ["fastScanner", "minVolume5mUsd", ["fastScannerMinVolume5mUsd"]],
+      fastScannerVolumeSpikeRatio: ["fastScanner", "volumeSpikeRatio", ["fastScannerVolumeSpikeRatio"]],
+      fastScannerMinVolumeDeltaUsd: ["fastScanner", "minVolumeDeltaUsd", ["fastScannerMinVolumeDeltaUsd"]],
+      fastScannerMinSwapCount5m: ["fastScanner", "minSwapCount5m", ["fastScannerMinSwapCount5m"]],
+      fastScannerSwapCountSpikeRatio: ["fastScanner", "swapCountSpikeRatio", ["fastScannerSwapCountSpikeRatio"]],
+      fastScannerMinSwapCountDelta: ["fastScanner", "minSwapCountDelta", ["fastScannerMinSwapCountDelta"]],
+      fastScannerBuySellImbalanceRatio: ["fastScanner", "buySellImbalanceRatio", ["fastScannerBuySellImbalanceRatio"]],
+      fastScannerMinPriceChangePct: ["fastScanner", "minPriceChangePct", ["fastScannerMinPriceChangePct"]],
+      fastScannerMinTriggerSignals: ["fastScanner", "minTriggerSignals", ["fastScannerMinTriggerSignals"]],
+      fastScannerRequireVolumeSpike: ["fastScanner", "requireVolumeSpike", ["fastScannerRequireVolumeSpike"]],
+      fastScannerTriggerCooldownMin: ["fastScanner", "triggerCooldownMin", ["fastScannerTriggerCooldownMin"]],
+      fastScannerLogEveryTicks: ["fastScanner", "logEveryTicks", ["fastScannerLogEveryTicks"]],
+      telegramQuietMode: ["telegramNotifications", "quietMode", ["telegramQuietMode"]],
+      telegramNotifyScreeningStart: ["telegramNotifications", "notifyScreeningStart", ["telegramNotifyScreeningStart"]],
+      telegramNotifyManagementStart: ["telegramNotifications", "notifyManagementStart", ["telegramNotifyManagementStart"]],
+      telegramNotifyNoCandidate: ["telegramNotifications", "notifyNoCandidate", ["telegramNotifyNoCandidate"]],
+      telegramNotifyNoPositionManagement: ["telegramNotifications", "notifyNoPositionManagement", ["telegramNotifyNoPositionManagement"]],
+      telegramNotifyAiSkipped: ["telegramNotifications", "notifyAiSkipped", ["telegramNotifyAiSkipped"]],
+      telegramDuplicateCooldownMin: ["telegramNotifications", "duplicateCooldownMin", ["telegramDuplicateCooldownMin"]],
+      telegramNoCandidateDigestEvery: ["telegramNotifications", "noCandidateDigestEvery", ["telegramNoCandidateDigestEvery"]],
+      telegramCompactNoDeploy: ["telegramNotifications", "compactNoDeploy", ["telegramCompactNoDeploy"]],
       // models
       managementModel: ["llm", "managementModel"],
       screeningModel: ["llm", "screeningModel"],
@@ -443,6 +639,42 @@ const toolMap = {
       rsiOversold: ["indicators", "rsiOversold", ["chartIndicators", "rsiOversold"]],
       rsiOverbought: ["indicators", "rsiOverbought", ["chartIndicators", "rsiOverbought"]],
       requireAllIntervals: ["indicators", "requireAllIntervals", ["chartIndicators", "requireAllIntervals"]],
+      // exit logic
+      rsiMacdExitEnabled: ["exitLogic", "rsiMacd", "enabled", ["exitLogic", "rsiMacd", "enabled"]],
+      rsiMacdExitThreshold: ["exitLogic", "rsiMacd", "rsiThreshold", ["exitLogic", "rsiMacd", "rsiThreshold"]],
+      rsiMacdUseMacd: ["exitLogic", "rsiMacd", "useMacd", ["exitLogic", "rsiMacd", "useMacd"]],
+      rsiMacdMinPnlPct: ["exitLogic", "rsiMacd", "minPnlPct", ["exitLogic", "rsiMacd", "minPnlPct"]],
+      rsiMacdRequirePriorDrawdown: ["exitLogic", "rsiMacd", "requirePriorDrawdown", ["exitLogic", "rsiMacd", "requirePriorDrawdown"]],
+      rsiMacdMinPriorDrawdownPct: ["exitLogic", "rsiMacd", "minPriorDrawdownPct", ["exitLogic", "rsiMacd", "minPriorDrawdownPct"]],
+      rsiMacdMinAgeMinutes: ["exitLogic", "rsiMacd", "minAgeMinutes", ["exitLogic", "rsiMacd", "minAgeMinutes"]],
+      safetyExitEnabled: ["exitLogic", "safetyExit", "enabled", ["exitLogic", "safetyExit", "enabled"]],
+      safetyExitMaxDrawdownTriggerPct: ["exitLogic", "safetyExit", "maxDrawdownTriggerPct", ["exitLogic", "safetyExit", "maxDrawdownTriggerPct"]],
+      safetyExitNewTakeProfitPct: ["exitLogic", "safetyExit", "newTakeProfitPct", ["exitLogic", "safetyExit", "newTakeProfitPct"]],
+      safetyExitConservativeModeOnly: ["exitLogic", "safetyExit", "conservativeModeOnly", ["exitLogic", "safetyExit", "conservativeModeOnly"]],
+      safetyExitConservativeMode: ["exitLogic", "safetyExit", "conservativeMode", ["exitLogic", "safetyExit", "conservativeMode"]],
+      // adaptive auto-tune
+      autoTuneEnabled: ["autoTune", "enabled", ["autoTuneEnabled"]],
+      autoTuneMode: ["autoTune", "mode", ["autoTuneMode"]],
+      autoTuneMinSamples: ["autoTune", "minSamples", ["autoTuneMinSamples"]],
+      autoTuneMaxChangePct: ["autoTune", "maxChangePct", ["autoTuneMaxChangePct"]],
+      autoTuneRecordSuggestions: ["autoTune", "recordSuggestions", ["autoTuneRecordSuggestions"]],
+      learningAiEnabled: ["learningAi", "enabled", ["learningAiEnabled"]],
+      learningAiBaseUrl: ["learningAi", "baseUrl", ["learningAiBaseUrl"]],
+      learningAiApiKey: ["learningAi", "apiKey", ["learningAiApiKey"]],
+      learningAiModel: ["learningAi", "model", ["learningAiModel"]],
+      // dual-sided mode
+      dualSidedEnabled: ["dualSided", "enabled", ["dualSidedEnabled"]],
+      dualSidedAutoMaxVolatility: ["dualSided", "autoMaxVolatility", ["dualSidedAutoMaxVolatility"]],
+      dualSidedBidAskPct: ["dualSided", "bidAskPct", ["dualSidedBidAskPct"]],
+      dualSidedSpotPct: ["dualSided", "spotPct", ["dualSidedSpotPct"]],
+      dualSidedSpotBinsAbove: ["dualSided", "spotBinsAbove", ["dualSidedSpotBinsAbove"]],
+      dualSidedSpotBinsBelow: ["dualSided", "spotBinsBelow", ["dualSidedSpotBinsBelow"]],
+      dualSidedSpotSwapRatio: ["dualSided", "spotSwapRatio", ["dualSidedSpotSwapRatio"]],
+      dualSidedPaperSlippagePct: ["dualSided", "paperSlippagePct", ["dualSidedPaperSlippagePct"]],
+      paperTradingEnabled: ["paper", "enabled", ["paperTradingEnabled"]],
+      paperLearningWeight: ["paper", "learningWeight", ["paperLearningWeight"]],
+      paperRequiresWalletBalance: ["paper", "requiresWalletBalance", ["paperRequiresWalletBalance"]],
+      paperInitialBalanceSol: ["paper", "initialBalanceSol", ["paperInitialBalanceSol"]],
     };
 
     const applied = {};
@@ -506,10 +738,19 @@ const toolMap = {
     // Apply to live config immediately after the persisted config is known-good.
     for (const [key, val] of Object.entries(applied)) {
       if (key.startsWith("_")) continue;
-      const [section, field] = CONFIG_MAP[key];
-      const before = config[section][field];
-      config[section][field] = val;
-      log("config", `update_config: config.${section}.${field} ${before} → ${val} (verify: ${config[section][field]})`);
+      const mapEntry = CONFIG_MAP[key];
+      const livePath = Array.isArray(mapEntry.at(-1)) ? mapEntry.slice(0, -1) : mapEntry.slice(0, 2);
+      let target = config;
+      for (const part of livePath.slice(0, -1)) {
+        if (!target[part] || typeof target[part] !== "object" || Array.isArray(target[part])) {
+          target[part] = {};
+        }
+        target = target[part];
+      }
+      const field = livePath[livePath.length - 1];
+      const before = target[field];
+      target[field] = val;
+      log("config", `update_config: config.${livePath.join(".")} ${before} -> ${val} (verify: ${target[field]})`);
     }
     if (
       applied.binsBelow != null ||
@@ -530,7 +771,8 @@ const toolMap = {
 
     for (const [key, val] of Object.entries(applied)) {
       if (key.startsWith("_")) continue;
-      const persistPath = CONFIG_MAP[key]?.[2];
+      const mapEntry = CONFIG_MAP[key] || [];
+      const persistPath = Array.isArray(mapEntry.at(-1)) ? mapEntry.at(-1) : null;
       if (Array.isArray(persistPath) && persistPath.length > 0) {
         let target = userConfig;
         for (const part of persistPath.slice(0, -1)) {
@@ -548,7 +790,8 @@ const toolMap = {
     fs.writeFileSync(USER_CONFIG_PATH, JSON.stringify(userConfig, null, 2));
 
     // Restart cron jobs if intervals changed
-    const intervalChanged = applied.managementIntervalMin != null || applied.screeningIntervalMin != null || applied.pnlPollIntervalSec != null;
+    const fastScannerChanged = Object.keys(applied).some((key) => key.startsWith("fastScanner"));
+    const intervalChanged = applied.managementIntervalMin != null || applied.screeningIntervalMin != null || applied.pnlPollIntervalSec != null || fastScannerChanged;
     if (intervalChanged && _cronRestarter) {
       _cronRestarter();
       log("config", `Cron restarted — management: ${config.schedule.managementIntervalMin}m, screening: ${config.schedule.screeningIntervalMin}m, pnlPoll: ${config.pnl.pollIntervalSec}s`);
@@ -571,6 +814,7 @@ const toolMap = {
 // Tools that modify on-chain state (need extra safety checks)
 const WRITE_TOOLS = new Set([
   "deploy_position",
+  "deploy_rebound_position",
   "claim_fees",
   "close_position",
   "swap_token",
@@ -609,9 +853,28 @@ export async function executeTool(name, args) {
     }
   }
 
+  // ─── Dual-sided routing: deploy_position → deployDualSided when enabled/auto ──
+  if (name === "deploy_position") {
+    const dsMode = config.dualSided?.enabled;
+    if (dsMode === true) {
+      log("executor", `🔀 Dual-sided mode=true — routing to deployDualSided`);
+      name = "deploy_dual_sided";
+    } else if (dsMode === "auto") {
+      const vol = Number(args.volatility ?? 0);
+      const maxVol = config.dualSided.autoMaxVolatility ?? 3;
+      if (vol > 0 && vol < maxVol) {
+        log("executor", `🔀 Dual-sided auto: volatility ${vol.toFixed(2)} < ${maxVol} → dual-sided`);
+        name = "deploy_dual_sided";
+      } else {
+        log("executor", `📊 Dual-sided auto: volatility ${vol.toFixed(2)} >= ${maxVol} → single bid_ask`);
+      }
+    }
+  }
+
   // ─── Execute ──────────────────────────────
   try {
-    const result = await fn(args);
+    const actualFn = (name === "deploy_dual_sided") ? deployDualSided : fn;
+    const result = await actualFn(args);
     const duration = Date.now() - startTime;
     const success = result?.success !== false && !result?.error;
 
@@ -626,8 +889,40 @@ export async function executeTool(name, args) {
     if (success) {
       if (name === "swap_token" && result.tx) {
         notifySwap({ inputSymbol: args.input_mint?.slice(0, 8), outputSymbol: args.output_mint === "So11111111111111111111111111111111111111112" || args.output_mint === "SOL" ? "SOL" : args.output_mint?.slice(0, 8), amountIn: result.amount_in, amountOut: result.amount_out, tx: result.tx }).catch(() => {});
-      } else if (name === "deploy_position") {
-        notifyDeploy({ pair: result.pool_name || args.pool_name || args.pool_address?.slice(0, 8), amountSol: args.amount_y ?? args.amount_sol ?? 0, position: result.position, tx: result.txs?.[0] ?? result.tx, priceRange: result.price_range, rangeCoverage: result.range_coverage, binStep: result.bin_step, baseFee: result.base_fee }).catch(() => {});
+      } else if (name === "deploy_position" || name === "deploy_rebound_position" || name === "deploy_dual_sided") {
+        // Fast scanner sends its own richer momentum+outcome report — skip the standard deploy card.
+        if (args._notify_source !== "fast_scanner") notifyDeploy({
+          pair: result.pool_name || args.pool_name || args.pool_address?.slice(0, 8),
+          amountSol: result.amount_y ?? args.amount_y ?? args.amount_sol ?? 0,
+          position: result.position,
+          tx: result.txs?.[0] ?? result.tx,
+          pool: result.pool || args.pool_address,
+          binRange: result.bin_range ? {
+            ...result.bin_range,
+            bins_below: result.bin_range.bins_below ?? (
+              result.bin_range.active != null && result.bin_range.min != null
+                ? Math.max(0, Number(result.bin_range.active) - Number(result.bin_range.min))
+                : undefined
+            ),
+            bins_above: result.bin_range.bins_above ?? (
+              result.bin_range.active != null && result.bin_range.max != null
+                ? Math.max(0, Number(result.bin_range.max) - Number(result.bin_range.active))
+                : 0
+            ),
+          } : null,
+          priceRange: result.price_range,
+          rangeCoverage: result.range_coverage,
+          binStep: result.bin_step,
+          baseFee: result.base_fee,
+          paper: !!result.paper,
+          dryRun: !!result.dry_run,
+          tvl: args.entry_tvl,
+          volume: args.entry_volume,
+          organic: result.organic_score ?? args.organic_score,
+          holders: args.entry_holders,
+          top10Pct: args.top10_pct ?? args.top10Pct,
+          migrationAgeHours: args.migration_age_hours ?? args.migrationAgeHours,
+        }).catch(() => {});
       } else if (name === "close_position") {
         notifyClose({ pair: result.pool_name || args.position_address?.slice(0, 8), pnlUsd: result.pnl_usd ?? 0, pnlPct: result.pnl_pct ?? 0 }).catch(() => {});
         // Note low-yield closes in pool memory so screener avoids redeploying
@@ -647,21 +942,60 @@ export async function executeTool(name, args) {
               result.auto_swapped = true;
               result.auto_swap_note = `Base token already auto-swapped back to SOL (${token.symbol || result.base_mint.slice(0, 8)} → SOL). Do NOT call swap_token again.`;
               if (swapResult?.amount_out) result.sol_received = swapResult.amount_out;
+              if (swapResult?.success && swapResult.tx) {
+                notifySwap({ inputSymbol: token.symbol || result.base_mint.slice(0, 8), outputSymbol: "SOL", amountIn: token.balance, amountOut: swapResult.amount_out, tx: swapResult.tx, context: "Auto swap setelah close" }).catch(() => {});
+              }
             }
           } catch (e) {
             log("executor_warn", `Auto-swap after close failed: ${e.message}`);
           }
         }
-      } else if (name === "claim_fees" && config.management.autoSwapAfterClaim && result.base_mint) {
-        try {
-          const balances = await getWalletBalances({});
-          const token = balances.tokens?.find(t => t.mint === result.base_mint);
-          if (token && token.usd >= 0.10) {
-            log("executor", `Auto-swapping claimed ${token.symbol || result.base_mint.slice(0, 8)} ($${token.usd.toFixed(2)}) back to SOL`);
-            await swapToken({ input_mint: result.base_mint, output_mint: "SOL", amount: token.balance });
+        // Dual-sided cascade: when one leg closes, close its sibling(s) too
+        const closedPos = getTrackedPosition(args.position_address);
+        if (closedPos?.dual_group_id) {
+          const siblings = getDualGroupSiblings(args.position_address);
+          for (const sib of siblings) {
+            if (sib.closed) continue;
+            log("executor", `🔀 Dual-sided cascade: closing sibling ${sib.dual_leg} leg ${sib.position.slice(0, 12)} (group ${closedPos.dual_group_id})`);
+            try {
+              const sibRes = await closePosition({ position_address: sib.position, reason: `Dual-sided cascade: ${closedPos.dual_leg} leg closed (${args.reason || "unknown"})` });
+              notifyClose({
+                pair: sibRes?.pool_name || sib.pool_name || sib.position.slice(0, 8),
+                pnlUsd: sibRes?.pnl_usd ?? 0,
+                pnlPct: sibRes?.pnl_pct ?? 0,
+                cascade: true,
+                leg: sib.dual_leg,
+              }).catch(() => {});
+            } catch (e) {
+              log("executor_warn", `Dual cascade close failed for ${sib.position}: ${e.message}`);
+            }
           }
-        } catch (e) {
-          log("executor_warn", `Auto-swap after claim failed: ${e.message}`);
+          result.dual_cascade_closed = siblings.filter(s => !s.closed).map(s => s.position);
+        }
+      } else if (name === "claim_fees") {
+        const claimedPos = getTrackedPosition(args.position_address);
+        notifyClaim({
+          pair: result.pool_name || claimedPos?.pool_name || args.position_address?.slice(0, 8),
+          tx: result.txs?.[0] ?? result.tx,
+          position: args.position_address,
+          pool: result.pool || claimedPos?.pool,
+          paper: !!claimedPos?.paper,
+          dryRun: !!result.dry_run,
+        }).catch(() => {});
+        if (config.management.autoSwapAfterClaim && result.base_mint) {
+          try {
+            const balances = await getWalletBalances({});
+            const token = balances.tokens?.find(t => t.mint === result.base_mint);
+            if (token && token.usd >= 0.10) {
+              log("executor", `Auto-swapping claimed ${token.symbol || result.base_mint.slice(0, 8)} ($${token.usd.toFixed(2)}) back to SOL`);
+              const swapResult = await swapToken({ input_mint: result.base_mint, output_mint: "SOL", amount: token.balance });
+              if (swapResult?.success && swapResult.tx) {
+                notifySwap({ inputSymbol: token.symbol || result.base_mint.slice(0, 8), outputSymbol: "SOL", amountIn: token.balance, amountOut: swapResult.amount_out, tx: swapResult.tx, context: "Auto swap setelah claim" }).catch(() => {});
+              }
+            }
+          } catch (e) {
+            log("executor_warn", `Auto-swap after claim failed: ${e.message}`);
+          }
         }
       }
     }
@@ -691,7 +1025,67 @@ export async function executeTool(name, args) {
  */
 async function runSafetyChecks(name, args) {
   switch (name) {
+    case "deploy_rebound_position": {
+      const r = config.specialModes?.rebound || {};
+      if (!r.enabled) {
+        return { pass: false, reason: "Rebound Mode is disabled. Set specialModes.rebound.enabled=true first." };
+      }
+      if (process.env.DRY_RUN !== "true" && r.dryRunOnly !== false) {
+        return { pass: false, reason: "Rebound live deploy blocked by specialModes.rebound.dryRunOnly=true." };
+      }
+
+      const dailyLossGuard = evaluateDailyLossGuard();
+      if (!dailyLossGuard.pass) return dailyLossGuard;
+
+      const poolThresholds = await validateDeployPoolThresholds(args);
+      if (!poolThresholds.pass) return poolThresholds;
+      if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
+
+      const tvl = numberOrNull(args.entry_tvl);
+      const minLiquidity = Number(r.minLiquidityForRebound ?? 15_000);
+      if (tvl != null && tvl < minLiquidity) {
+        return { pass: false, reason: `Rebound TVL $${tvl} below minLiquidityForRebound $${minLiquidity}.` };
+      }
+
+      const balanceSource = process.env.DRY_RUN === "true" && config.paper?.enabled !== false
+        ? getPaperWalletSummary(config.paper?.initialBalanceSol ?? 1)
+        : await getWalletBalances();
+      const walletSol = Number(balanceSource?.balance_sol ?? balanceSource?.sol ?? 0);
+      const maxByPct = walletSol * Number(r.maxPositionSizePct ?? 0.07);
+      const defaultAmountY = Math.max(0.01, Math.min(Number(r.maxDeployAmountSol ?? 0.5), maxByPct || Number(r.maxDeployAmountSol ?? 0.5)));
+      const amountY = Number(args.amount_y ?? args.amount_sol ?? defaultAmountY);
+      if (!Number.isFinite(amountY) || amountY <= 0) {
+        return { pass: false, reason: "Must provide a positive rebound SOL amount." };
+      }
+      const maxAllowed = Math.min(Number(r.maxDeployAmountSol ?? amountY), Number(config.risk.maxDeployAmount ?? amountY));
+      if (amountY > maxAllowed) {
+        return { pass: false, reason: `Rebound amount ${amountY} SOL exceeds cap ${maxAllowed} SOL.` };
+      }
+      if (Number.isFinite(maxByPct) && maxByPct > 0 && amountY > maxByPct) {
+        return {
+          pass: false,
+          reason: `Rebound amount ${amountY} SOL exceeds maxPositionSizePct cap ${maxByPct.toFixed(4)} SOL.`,
+        };
+      }
+
+      const positions = await getMyPositions({ force: true });
+      if (positions.total_positions >= config.risk.maxPositions) {
+        return { pass: false, reason: `Max positions (${config.risk.maxPositions}) reached. Close a position first.` };
+      }
+      if (positions.positions.some((p) => p.pool === args.pool_address)) {
+        return { pass: false, reason: `Already have an open position in pool ${args.pool_address}.` };
+      }
+      if (args.base_mint && positions.positions.some((p) => p.base_mint === args.base_mint)) {
+        return { pass: false, reason: `Already holding base token ${args.base_mint} in another pool.` };
+      }
+
+      return { pass: true };
+    }
+
     case "deploy_position": {
+      const dailyLossGuard = evaluateDailyLossGuard();
+      if (!dailyLossGuard.pass) return dailyLossGuard;
+
       const poolThresholds = await validateDeployPoolThresholds(args);
       if (!poolThresholds.pass) return poolThresholds;
       if (poolThresholds.entryMarketData) Object.assign(args, poolThresholds.entryMarketData);
@@ -718,6 +1112,7 @@ async function runSafetyChecks(name, args) {
       const requestedBinsAbove = Number(args.bins_above ?? 0);
       const minBinsBelow = Math.max(MIN_SAFE_BINS_BELOW, Number(config.strategy.minBinsBelow ?? MIN_SAFE_BINS_BELOW));
       const isSingleSidedSol = deployAmountY > 0 && deployAmountX <= 0;
+      const isDualLeg = args._dual_group_id != null;
       const requestedTotalBins = requestedBinsBelow + requestedBinsAbove;
       const requestedVolatility = args.volatility == null ? null : Number(args.volatility);
       if (args.volatility != null && (!Number.isFinite(requestedVolatility) || requestedVolatility <= 0)) {
@@ -756,6 +1151,7 @@ async function runSafetyChecks(name, args) {
       }
       if (
         isSingleSidedSol &&
+        !isDualLeg &&
         args.upside_pct == null &&
         (!Number.isFinite(requestedBinsAbove) || !Number.isInteger(requestedBinsAbove) || requestedBinsAbove !== 0)
       ) {
@@ -767,24 +1163,36 @@ async function runSafetyChecks(name, args) {
 
       // Check position count limit + duplicate pool guard — force fresh scan to avoid stale cache
       const positions = await getMyPositions({ force: true });
-      if (positions.total_positions >= config.risk.maxPositions) {
+      // For maxPositions: count dual groups as 1 logical position
+      let logicalPositionCount = positions.total_positions;
+      if (config.dualSided?.enabled) {
+        const dualGroups = new Set();
+        for (const p of positions.positions) {
+          const tracked = getTrackedPosition(p.position);
+          if (tracked?.dual_group_id) dualGroups.add(tracked.dual_group_id);
+        }
+        // Each dual group has 2 positions but counts as 1 logical
+        logicalPositionCount = positions.total_positions - dualGroups.size;
+      }
+      if (logicalPositionCount >= config.risk.maxPositions) {
         return {
           pass: false,
-          reason: `Max positions (${config.risk.maxPositions}) reached. Close a position first.`,
+          reason: `Max positions (${config.risk.maxPositions}) reached (${logicalPositionCount} logical). Close a position first.`,
         };
       }
       const alreadyInPool = positions.positions.some(
         (p) => p.pool === args.pool_address
       );
-      if (alreadyInPool) {
+      // Allow same-pool deploy for the second leg of a dual-sided deploy
+      if (alreadyInPool && !isDualLeg) {
         return {
           pass: false,
           reason: `Already have an open position in pool ${args.pool_address}. Cannot open duplicate.`,
         };
       }
 
-      // Block same base token across different pools
-      if (args.base_mint) {
+      // Block same base token across different pools (skip for dual legs — same pool same token)
+      if (args.base_mint && !isDualLeg) {
         const alreadyHasMint = positions.positions.some(
           (p) => p.base_mint === args.base_mint
         );

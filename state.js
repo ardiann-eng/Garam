@@ -16,6 +16,17 @@ const STATE_FILE = repoPath("state.json");
 
 const MAX_RECENT_EVENTS = 20;
 const MAX_INSTRUCTION_LENGTH = 280;
+const MAX_PAPER_LEDGER_EVENTS = 100;
+
+function round6(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n * 1e6) / 1e6 : 0;
+}
+
+function round4(value) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.round(n * 1e4) / 1e4 : 0;
+}
 
 function sanitizeStoredText(text, maxLen = MAX_INSTRUCTION_LENGTH) {
   if (text == null) return null;
@@ -58,6 +69,7 @@ export function trackPosition({
   position,
   pool,
   pool_name,
+  base_mint = null,
   strategy,
   bin_range = {},
   amount_sol,
@@ -73,12 +85,23 @@ export function trackPosition({
   entry_tvl = null,
   entry_volume = null,
   entry_holders = null,
+  special_mode = null,
+  rebound_group_id = null,
+  rebound_plan = null,
+  dual_group_id = null,
+  dual_leg = null, // "bid_ask" | "spot" — which leg of a dual-sided deploy
+  paper = false,
+  paper_entry_price = null,
+  paper_current_price = null,
+  paper_entry_active_bin = null,
 }) {
   const state = load();
   state.positions[position] = {
     position,
     pool,
     pool_name,
+    base_mint,
+    paper: !!paper,
     strategy,
     bin_range,
     amount_sol,
@@ -94,6 +117,14 @@ export function trackPosition({
     entry_tvl,
     entry_volume,
     entry_holders,
+    special_mode,
+    rebound_group_id,
+    rebound_plan,
+    dual_group_id,
+    dual_leg,
+    paper_entry_price,
+    paper_current_price,
+    paper_entry_active_bin,
     signal_snapshot: signal_snapshot || null,
     deployed_at: new Date().toISOString(),
     out_of_range_since: null,
@@ -104,6 +135,11 @@ export function trackPosition({
     closed_at: null,
     notes: [],
     peak_pnl_pct: 0,
+    peak_fee_per_tvl_24h: null,
+    max_drawdown_pnl_pct: null,
+    safety_exit_active: false,
+    safety_exit_take_profit_pct: null,
+    safety_exit_triggered_at: null,
     pending_peak_pnl_pct: null,
     pending_peak_started_at: null,
     pending_trailing_current_pnl_pct: null,
@@ -186,12 +222,17 @@ function pushEvent(state, event) {
 /**
  * Mark a position as closed.
  */
-export function recordClose(position_address, reason) {
+export function recordClose(position_address, reason, metrics = {}) {
   const state = load();
   const pos = state.positions[position_address];
   if (!pos) return;
   pos.closed = true;
   pos.closed_at = new Date().toISOString();
+  if (metrics && typeof metrics === "object") {
+    if (metrics.paper_closed_pnl_pct != null) pos.paper_closed_pnl_pct = metrics.paper_closed_pnl_pct;
+    if (metrics.paper_closed_pnl_usd != null) pos.paper_closed_pnl_usd = metrics.paper_closed_pnl_usd;
+    if (metrics.paper_closed_final_value_usd != null) pos.paper_closed_final_value_usd = metrics.paper_closed_final_value_usd;
+  }
   pos.notes.push(`Closed at ${pos.closed_at}: ${reason}`);
   pushEvent(state, { action: "close", position: position_address, pool_name: pos.pool_name || pos.pool, reason });
   save(state);
@@ -331,12 +372,230 @@ export function getTrackedPositions(openOnly = false) {
   return openOnly ? all.filter((p) => !p.closed) : all;
 }
 
+function buildPaperWalletFromPositions(state, initialBalanceSol = 1) {
+  const wallet = {
+    version: 2,
+    initial_balance_sol: round6(initialBalanceSol),
+    balance_sol: round6(initialBalanceSol),
+    deployed_sol: 0,
+    realized_pnl_sol: 0,
+    realized_pnl_usd: 0,
+    opened_count: 0,
+    closed_count: 0,
+    ledger: [],
+  };
+
+  const events = [];
+  for (const pos of Object.values(state.positions || {}).filter((p) => p.paper)) {
+    const amountSol = Number(pos.amount_sol || 0);
+    if (!Number.isFinite(amountSol) || amountSol <= 0) continue;
+    events.push({ type: "open", ts: pos.deployed_at || new Date().toISOString(), pos, amountSol });
+    if (pos.closed) {
+      events.push({ type: "close", ts: pos.closed_at || new Date().toISOString(), pos, amountSol });
+    }
+  }
+  events.sort((a, b) => new Date(a.ts).getTime() - new Date(b.ts).getTime());
+
+  for (const event of events) {
+    const { pos, amountSol } = event;
+    if (event.type === "open") {
+      wallet.balance_sol = round6(wallet.balance_sol - amountSol);
+      wallet.opened_count += 1;
+      wallet.ledger.push({
+        ts: event.ts,
+        type: "open",
+        position: pos.position,
+        pool_name: pos.pool_name || pos.pool,
+        amount_sol: round6(amountSol),
+        balance_sol: wallet.balance_sol,
+      });
+      continue;
+    }
+
+    const pnlPct = Number(pos.paper_closed_pnl_pct ?? pos.peak_pnl_pct ?? 0);
+    const finalSol = round6(amountSol * (1 + (Number.isFinite(pnlPct) ? pnlPct : 0) / 100));
+    const pnlSol = round6(finalSol - amountSol);
+    const pnlUsd = Number(pos.paper_closed_pnl_usd ?? pos.paper_estimated_pnl_usd ?? 0);
+    wallet.balance_sol = round6(wallet.balance_sol + finalSol);
+    wallet.realized_pnl_sol = round6(wallet.realized_pnl_sol + pnlSol);
+    wallet.realized_pnl_usd = round4(wallet.realized_pnl_usd + (Number.isFinite(pnlUsd) ? pnlUsd : 0));
+    wallet.closed_count += 1;
+    wallet.ledger.push({
+      ts: event.ts,
+      type: "close",
+      position: pos.position,
+      pool_name: pos.pool_name || pos.pool,
+      amount_sol: round6(finalSol),
+      pnl_sol: pnlSol,
+      pnl_pct: Number.isFinite(pnlPct) ? round4(pnlPct) : 0,
+      balance_sol: wallet.balance_sol,
+    });
+  }
+
+  wallet.deployed_sol = round6(Object.values(state.positions || {})
+    .filter((p) => p.paper && !p.closed)
+    .reduce((sum, p) => sum + (Number(p.amount_sol) || 0), 0));
+
+  wallet.ledger = wallet.ledger.slice(-MAX_PAPER_LEDGER_EVENTS);
+  return wallet;
+}
+
+function ensurePaperWallet(state, initialBalanceSol = 1) {
+  if (!state.paperWallet || Number(state.paperWallet.version || 0) < 2) {
+    state.paperWallet = buildPaperWalletFromPositions(state, initialBalanceSol);
+  }
+  state.paperWallet.version ||= 2;
+  state.paperWallet.ledger ||= [];
+  state.paperWallet.balance_sol = round6(state.paperWallet.balance_sol ?? initialBalanceSol);
+  state.paperWallet.deployed_sol = round6(state.paperWallet.deployed_sol ?? 0);
+  state.paperWallet.realized_pnl_sol = round6(state.paperWallet.realized_pnl_sol ?? 0);
+  state.paperWallet.realized_pnl_usd = round4(state.paperWallet.realized_pnl_usd ?? 0);
+  state.paperWallet.opened_count = Number(state.paperWallet.opened_count || 0);
+  state.paperWallet.closed_count = Number(state.paperWallet.closed_count || 0);
+  return state.paperWallet;
+}
+
+export function getPaperWalletSummary(initialBalanceSol = 1) {
+  const state = load();
+  const wallet = ensurePaperWallet(state, initialBalanceSol);
+  save(state);
+  return {
+    initial_balance_sol: wallet.initial_balance_sol,
+    balance_sol: wallet.balance_sol,
+    deployed_sol: wallet.deployed_sol,
+    realized_pnl_sol: wallet.realized_pnl_sol,
+    realized_pnl_usd: wallet.realized_pnl_usd,
+    opened_count: wallet.opened_count,
+    closed_count: wallet.closed_count,
+    ledger: [...(wallet.ledger || [])],
+  };
+}
+
+export function debitPaperWallet({ position, pool_name, amount_sol, initial_value_usd = null, initialBalanceSol = 1 }) {
+  const state = load();
+  const wallet = ensurePaperWallet(state, initialBalanceSol);
+  if ((wallet.ledger || []).some((event) => event.type === "open" && event.position === position)) {
+    return getPaperWalletSummary(initialBalanceSol);
+  }
+
+  const amount = round6(amount_sol);
+  if (amount <= 0) throw new Error("paper debit amount must be positive");
+  if (wallet.balance_sol + 1e-9 < amount) {
+    throw new Error(`paper wallet balance ${wallet.balance_sol} SOL is below deploy amount ${amount} SOL`);
+  }
+
+  wallet.balance_sol = round6(wallet.balance_sol - amount);
+  wallet.deployed_sol = round6(wallet.deployed_sol + amount);
+  wallet.opened_count += 1;
+  wallet.ledger.push({
+    ts: new Date().toISOString(),
+    type: "open",
+    position,
+    pool_name,
+    amount_sol: amount,
+    initial_value_usd: initial_value_usd != null ? round4(initial_value_usd) : null,
+    balance_sol: wallet.balance_sol,
+    deployed_sol: wallet.deployed_sol,
+  });
+  wallet.ledger = wallet.ledger.slice(-MAX_PAPER_LEDGER_EVENTS);
+  save(state);
+  log("state", `Paper wallet debit ${amount} SOL for ${pool_name || position}; balance=${wallet.balance_sol} SOL`);
+  return getPaperWalletSummary(initialBalanceSol);
+}
+
+export function creditPaperWallet({ position, pool_name, amount_sol, pnl_pct = 0, pnl_usd = 0, final_value_usd = null, initialBalanceSol = 1 }) {
+  const state = load();
+  const wallet = ensurePaperWallet(state, initialBalanceSol);
+  if ((wallet.ledger || []).some((event) => event.type === "close" && event.position === position)) {
+    return getPaperWalletSummary(initialBalanceSol);
+  }
+
+  const amount = round6(amount_sol);
+  const pct = Number(pnl_pct);
+  const finalSol = round6(amount * (1 + (Number.isFinite(pct) ? pct : 0) / 100));
+  const pnlSol = round6(finalSol - amount);
+  const usd = Number(pnl_usd);
+
+  wallet.balance_sol = round6(wallet.balance_sol + finalSol);
+  wallet.deployed_sol = round6(Math.max(0, wallet.deployed_sol - amount));
+  wallet.realized_pnl_sol = round6(wallet.realized_pnl_sol + pnlSol);
+  wallet.realized_pnl_usd = round4(wallet.realized_pnl_usd + (Number.isFinite(usd) ? usd : 0));
+  wallet.closed_count += 1;
+  wallet.ledger.push({
+    ts: new Date().toISOString(),
+    type: "close",
+    position,
+    pool_name,
+    amount_sol: finalSol,
+    principal_sol: amount,
+    pnl_sol: pnlSol,
+    pnl_usd: Number.isFinite(usd) ? round4(usd) : 0,
+    pnl_pct: Number.isFinite(pct) ? round4(pct) : 0,
+    final_value_usd: final_value_usd != null ? round4(final_value_usd) : null,
+    balance_sol: wallet.balance_sol,
+    deployed_sol: wallet.deployed_sol,
+  });
+  wallet.ledger = wallet.ledger.slice(-MAX_PAPER_LEDGER_EVENTS);
+  save(state);
+  log("state", `Paper wallet credit ${finalSol} SOL for ${pool_name || position}; balance=${wallet.balance_sol} SOL`);
+  return getPaperWalletSummary(initialBalanceSol);
+}
+
+export function getOpenPaperPositions() {
+  return getTrackedPositions(true).filter((p) => p.paper);
+}
+
 /**
  * Get a single tracked position.
  */
 export function getTrackedPosition(position_address) {
   const state = load();
   return state.positions[position_address] || null;
+}
+
+/**
+ * Get all open positions that share the same dual_group_id.
+ */
+export function getDualGroupPositions(dual_group_id) {
+  if (!dual_group_id) return [];
+  return getTrackedPositions(true).filter((p) => p.dual_group_id === dual_group_id);
+}
+
+/**
+ * Check if a position is part of a dual-sided group.
+ */
+export function isDualGroupMember(position_address) {
+  const pos = getTrackedPosition(position_address);
+  return pos?.dual_group_id != null;
+}
+
+/**
+ * Get the sibling position(s) in the same dual group.
+ */
+export function getDualGroupSiblings(position_address) {
+  const pos = getTrackedPosition(position_address);
+  if (!pos?.dual_group_id) return [];
+  return getDualGroupPositions(pos.dual_group_id).filter((p) => p.position !== position_address);
+}
+
+/**
+ * Count logical positions (dual groups count as 1).
+ */
+export function getLogicalPositionCount() {
+  const open = getTrackedPositions(true);
+  const dualGroups = new Set();
+  let count = 0;
+  for (const p of open) {
+    if (p.dual_group_id) {
+      if (!dualGroups.has(p.dual_group_id)) {
+        dualGroups.add(p.dual_group_id);
+        count++;
+      }
+    } else {
+      count++;
+    }
+  }
+  return count;
 }
 
 /**
@@ -356,6 +615,7 @@ export function getStateSummary() {
     positions: open.map((p) => ({
       position: p.position,
       pool: p.pool,
+      paper: !!p.paper,
       strategy: p.strategy,
       deployed_at: p.deployed_at,
       out_of_range_since: p.out_of_range_since,
@@ -364,6 +624,8 @@ export function getStateSummary() {
       initial_fee_tvl_24h: p.initial_fee_tvl_24h,
       rebalance_count: p.rebalance_count,
       instruction: p.instruction || null,
+      dual_group_id: p.dual_group_id || null,
+      dual_leg: p.dual_leg || null,
     })),
     last_updated: state.lastUpdated,
     recent_events: (state.recentEvents || []).slice(-10),
@@ -378,11 +640,24 @@ export function getStateSummary() {
  * @param {object} mgmtConfig
  * Returns { action, reason } or null if no exit needed.
  */
-export function updatePnlAndCheckExits(position_address, positionData, mgmtConfig) {
-  const { pnl_pct: currentPnlPct, pnl_pct_suspicious, in_range, fee_per_tvl_24h } = positionData;
+export function updatePnlAndCheckExits(position_address, positionData, mgmtConfig, exitLogicConfig = {}) {
+  const {
+    pnl_pct: currentPnlPct,
+    pnl_pct_suspicious,
+    in_range,
+    fee_per_tvl_24h,
+    active_bin,
+    lower_bin,
+    upper_bin,
+    minutes_out_of_range,
+  } = positionData;
   const state = load();
   const pos = state.positions[position_address];
   if (!pos || pos.closed) return null;
+  const reboundPlan = pos.special_mode === "rebound" ? (pos.rebound_plan || {}) : null;
+  const stopLossPct = reboundPlan?.stopLossPct ?? mgmtConfig.stopLossPct;
+  const takeProfitPct = reboundPlan?.takeProfitPct ?? mgmtConfig.takeProfitPct;
+  const maxHoldMinutes = reboundPlan?.maxHoldMinutes;
 
   if (pos.confirmed_trailing_exit_until) {
     if (new Date(pos.confirmed_trailing_exit_until).getTime() > Date.now() && pos.confirmed_trailing_exit_reason) {
@@ -416,14 +691,87 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
     log("state", `Position ${position_address} back in range`);
   }
 
+  // Phase 3A: Track cumulative in-range minutes for accurate paper PnL
+  if (in_range === true) {
+    // Increment by poll interval (default 3 sec = 0.05 min)
+    const pollIntervalMin = 0.05; // 3 seconds default poll
+    pos.cumulative_in_range_minutes = (pos.cumulative_in_range_minutes ?? 0) + pollIntervalMin;
+    changed = true;
+  }
+
+  const currentFeePerTvl = Number(fee_per_tvl_24h);
+  if (Number.isFinite(currentFeePerTvl)) {
+    const peakFee = Number(pos.peak_fee_per_tvl_24h);
+    if (!Number.isFinite(peakFee) || currentFeePerTvl > peakFee) {
+      pos.peak_fee_per_tvl_24h = currentFeePerTvl;
+      changed = true;
+    }
+  }
+
+  const safetyConfig = exitLogicConfig?.safetyExit || {};
+  const safetyEnabled = !!safetyConfig.enabled &&
+    (!safetyConfig.conservativeModeOnly || !!safetyConfig.conservativeMode);
+  if (!pnl_pct_suspicious && currentPnlPct != null) {
+    const currentDrawdown = Number(currentPnlPct);
+    const maxDrawdown = Number(pos.max_drawdown_pnl_pct);
+    if (!Number.isFinite(maxDrawdown) || currentDrawdown < maxDrawdown) {
+      pos.max_drawdown_pnl_pct = currentDrawdown;
+      changed = true;
+    }
+
+    if (
+      safetyEnabled &&
+      !pos.safety_exit_active &&
+      currentDrawdown <= Number(safetyConfig.maxDrawdownTriggerPct ?? -8)
+    ) {
+      pos.safety_exit_active = true;
+      pos.safety_exit_take_profit_pct = Number(safetyConfig.newTakeProfitPct ?? 0);
+      pos.safety_exit_triggered_at = new Date().toISOString();
+      changed = true;
+      log("state", `Safety Exit triggered: Max Drawdown ${currentDrawdown.toFixed(2)}% -> changing TP to ${pos.safety_exit_take_profit_pct}%`);
+    }
+  }
+
   if (changed) save(state);
 
+  if (
+    safetyEnabled &&
+    pos.safety_exit_active &&
+    !pnl_pct_suspicious &&
+    currentPnlPct != null &&
+    currentPnlPct >= Number(pos.safety_exit_take_profit_pct ?? safetyConfig.newTakeProfitPct ?? 0)
+  ) {
+    const drawdown = Number(pos.max_drawdown_pnl_pct ?? currentPnlPct);
+    const target = Number(pos.safety_exit_take_profit_pct ?? safetyConfig.newTakeProfitPct ?? 0);
+    return {
+      action: "SAFETY_EXIT",
+      reason: `Safety Exit: Max Drawdown ${drawdown.toFixed(2)}% -> TP ${target}%, current PnL ${currentPnlPct.toFixed(2)}%`,
+    };
+  }
+
   // ── Stop loss ──────────────────────────────────────────────────
-  if (!pnl_pct_suspicious && currentPnlPct != null && mgmtConfig.stopLossPct != null && currentPnlPct <= mgmtConfig.stopLossPct) {
+  if (!pnl_pct_suspicious && currentPnlPct != null && stopLossPct != null && currentPnlPct <= stopLossPct) {
     return {
       action: "STOP_LOSS",
-      reason: `Stop loss: PnL ${currentPnlPct.toFixed(2)}% <= ${mgmtConfig.stopLossPct}%`,
+      reason: `${reboundPlan ? "Rebound " : ""}Stop loss: PnL ${currentPnlPct.toFixed(2)}% <= ${stopLossPct}%`,
     };
+  }
+
+  if (!pnl_pct_suspicious && currentPnlPct != null && takeProfitPct != null && reboundPlan && currentPnlPct >= takeProfitPct) {
+    return {
+      action: "TAKE_PROFIT",
+      reason: `Rebound take profit: PnL ${currentPnlPct.toFixed(2)}% >= ${takeProfitPct}%`,
+    };
+  }
+
+  if (reboundPlan && maxHoldMinutes != null && pos.deployed_at) {
+    const ageMinutes = Math.floor((Date.now() - new Date(pos.deployed_at).getTime()) / 60000);
+    if (ageMinutes >= maxHoldMinutes) {
+      return {
+        action: "TIME_EXIT",
+        reason: `Rebound time exit: held ${ageMinutes}m >= ${maxHoldMinutes}m`,
+      };
+    }
   }
 
   // ── Trailing TP ────────────────────────────────────────────────
@@ -442,8 +790,49 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
   }
 
   // ── Out of range too long ──────────────────────────────────────
+  const activeBin = Number(active_bin);
+  const lowerBin = Number(lower_bin);
+  const upperBin = Number(upper_bin);
+  const minutesOORFromPosition = Number(minutes_out_of_range);
+  const minutesOOR = Number.isFinite(minutesOORFromPosition)
+    ? minutesOORFromPosition
+    : pos.out_of_range_since
+      ? Math.floor((Date.now() - new Date(pos.out_of_range_since).getTime()) / 60000)
+      : 0;
+
+  if (
+    mgmtConfig.fastOorProfitExitEnabled &&
+    !pnl_pct_suspicious &&
+    Number.isFinite(activeBin) &&
+    Number.isFinite(upperBin) &&
+    activeBin > upperBin &&
+    currentPnlPct != null &&
+    currentPnlPct >= (mgmtConfig.fastOorProfitMinPnlPct ?? 0) &&
+    minutesOOR >= (mgmtConfig.fastOorProfitWaitMinutes ?? mgmtConfig.outOfRangeWaitMinutes)
+  ) {
+    return {
+      action: "FAST_OOR_PROFIT",
+      reason: `Fast OOR profit exit: active bin ${activeBin} > upper ${upperBin}, PnL ${currentPnlPct.toFixed(2)}%, OOR ${minutesOOR}m`,
+    };
+  }
+
+  if (
+    mgmtConfig.dumpOorEmergencyEnabled &&
+    !pnl_pct_suspicious &&
+    Number.isFinite(activeBin) &&
+    Number.isFinite(lowerBin) &&
+    activeBin < lowerBin &&
+    currentPnlPct != null &&
+    currentPnlPct <= (mgmtConfig.dumpOorMaxLossPct ?? mgmtConfig.stopLossPct) &&
+    minutesOOR >= (mgmtConfig.dumpOorWaitMinutes ?? 0)
+  ) {
+    return {
+      action: "DUMP_OOR_EMERGENCY",
+      reason: `Dump OOR emergency: active bin ${activeBin} < lower ${lowerBin}, PnL ${currentPnlPct.toFixed(2)}%, OOR ${minutesOOR}m`,
+    };
+  }
+
   if (pos.out_of_range_since) {
-    const minutesOOR = Math.floor((Date.now() - new Date(pos.out_of_range_since).getTime()) / 60000);
     if (minutesOOR >= mgmtConfig.outOfRangeWaitMinutes) {
       return {
         action: "OUT_OF_RANGE",
@@ -454,6 +843,21 @@ export function updatePnlAndCheckExits(position_address, positionData, mgmtConfi
 
   // ── Low yield (only after position has had time to accumulate fees) ───
   const { age_minutes } = positionData;
+  const peakFeePerTvl = Number(pos.peak_fee_per_tvl_24h);
+  if (
+    mgmtConfig.feeDecayExitEnabled &&
+    Number.isFinite(currentFeePerTvl) &&
+    Number.isFinite(peakFeePerTvl) &&
+    peakFeePerTvl >= (mgmtConfig.feeDecayMinPeakFeePerTvl24h ?? mgmtConfig.minFeePerTvl24h ?? 0) &&
+    currentFeePerTvl <= peakFeePerTvl * (1 - ((mgmtConfig.feeDecayDropPct ?? 50) / 100)) &&
+    (age_minutes == null || age_minutes >= (mgmtConfig.feeDecayMinAgeMinutes ?? mgmtConfig.minAgeBeforeYieldCheck ?? 60))
+  ) {
+    return {
+      action: "FEE_DECAY",
+      reason: `Fee decay: fee/TVL ${currentFeePerTvl.toFixed(2)}% dropped from peak ${peakFeePerTvl.toFixed(2)}% by >= ${mgmtConfig.feeDecayDropPct ?? 50}%`,
+    };
+  }
+
   const minAgeForYieldCheck = mgmtConfig.minAgeBeforeYieldCheck ?? 60;
   if (
     fee_per_tvl_24h != null &&
@@ -503,6 +907,7 @@ export function syncOpenPositions(active_addresses) {
   for (const posId in state.positions) {
     const pos = state.positions[posId];
     if (pos.closed || activeSet.has(posId)) continue;
+    if (pos.paper) continue;
 
     // Grace period: newly deployed positions may not be indexed yet
     const deployedAt = pos.deployed_at ? new Date(pos.deployed_at).getTime() : 0;

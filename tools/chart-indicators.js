@@ -22,6 +22,7 @@ function buildSignalSummary(payload) {
   const candle = latest?.candle || {};
   const previousCandle = latest?.previousCandle || {};
   const rsi = safeNum(latest?.rsi?.value);
+  const macd = latest?.macd || {};
   const bollinger = latest?.bollinger || {};
   const supertrend = latest?.supertrend || {};
   const fibonacciLevels = latest?.fibonacci?.levels || {};
@@ -29,6 +30,9 @@ function buildSignalSummary(payload) {
     close: safeNum(candle.close),
     previousClose: safeNum(previousCandle.close),
     rsi,
+    macdLine: safeNum(macd.macd ?? macd.line ?? macd.value ?? macd.macdLine),
+    macdSignal: safeNum(macd.signal ?? macd.signalLine),
+    macdHistogram: safeNum(macd.histogram ?? macd.hist),
     lowerBand: safeNum(bollinger.lower),
     middleBand: safeNum(bollinger.middle),
     upperBand: safeNum(bollinger.upper),
@@ -39,6 +43,27 @@ function buildSignalSummary(payload) {
     fib50: safeNum(fibonacciLevels["0.500"]),
     fib618: safeNum(fibonacciLevels["0.618"]),
     fib786: safeNum(fibonacciLevels["0.786"]),
+  };
+}
+
+export function evaluateRsiMacdExitPayload(payload, {
+  rsiThreshold = config.exitLogic?.rsiMacd?.rsiThreshold ?? 70,
+  useMacd = config.exitLogic?.rsiMacd?.useMacd ?? true,
+} = {}) {
+  const signal = buildSignalSummary(payload);
+  const rsi = signal.rsi;
+  const macdLine = signal.macdLine;
+  const macdSignal = signal.macdSignal;
+  const rsiOk = rsi != null && rsi > rsiThreshold;
+  const macdOk = !useMacd || (macdLine != null && macdSignal != null && macdLine > macdSignal);
+  const confirmed = rsiOk && macdOk;
+
+  return {
+    confirmed,
+    reason: confirmed
+      ? `RSI+MACD exit: RSI ${rsi.toFixed(2)} > ${rsiThreshold}, MACD ${macdLine?.toFixed?.(6) ?? macdLine} > signal ${macdSignal?.toFixed?.(6) ?? macdSignal}`
+      : `RSI+MACD not confirmed: RSI ${rsi ?? "n/a"} ${rsiOk ? ">" : "<="} ${rsiThreshold}, MACD ${macdLine ?? "n/a"} ${macdOk ? ">" : "<="} signal ${macdSignal ?? "n/a"}`,
+    signal,
   };
 }
 
@@ -294,6 +319,76 @@ export async function confirmIndicatorPreset({
     reason: confirmed
       ? `${preset} confirmed on ${successful.filter((entry) => entry.confirmed).map((entry) => entry.interval).join(", ")}`
       : `${preset} not confirmed on ${successful.map((entry) => entry.interval).join(", ")}`,
+    intervals: results,
+  };
+}
+
+export async function confirmRsiMacdExit({
+  mint,
+  intervals = config.indicators.intervals,
+  refresh = false,
+  rsiThreshold = config.exitLogic?.rsiMacd?.rsiThreshold ?? 70,
+  useMacd = config.exitLogic?.rsiMacd?.useMacd ?? true,
+} = {}) {
+  if (!mint) {
+    return { enabled: false, confirmed: false, reason: "Missing base mint for RSI+MACD exit", intervals: [] };
+  }
+
+  const targets = normalizeIntervals(intervals);
+  if (targets.length === 0) {
+    return { enabled: true, confirmed: false, reason: "No RSI+MACD intervals configured", intervals: [] };
+  }
+
+  const results = [];
+  for (const interval of targets) {
+    try {
+      const payload = await fetchChartIndicatorsForMint(mint, { interval, refresh });
+      const evaluation = evaluateRsiMacdExitPayload(payload, { rsiThreshold, useMacd });
+      results.push({
+        interval,
+        ok: true,
+        confirmed: !!evaluation.confirmed,
+        reason: evaluation.reason,
+        signal: evaluation.signal,
+        latest: payload?.latest || null,
+      });
+    } catch (error) {
+      log("indicators_warn", `RSI+MACD exit fetch failed for ${mint.slice(0, 8)} ${interval}: ${error.message}`);
+      results.push({
+        interval,
+        ok: false,
+        confirmed: false,
+        reason: error.message,
+        signal: null,
+        latest: null,
+      });
+    }
+  }
+
+  const successful = results.filter((entry) => entry.ok);
+  if (successful.length === 0) {
+    return {
+      enabled: true,
+      confirmed: false,
+      skipped: true,
+      reason: "RSI+MACD API unavailable; no indicator exit",
+      intervals: results,
+    };
+  }
+
+  const requireAll = !!config.indicators.requireAllIntervals;
+  const confirmed = requireAll
+    ? successful.every((entry) => entry.confirmed)
+    : successful.some((entry) => entry.confirmed);
+
+  return {
+    enabled: true,
+    confirmed,
+    skipped: false,
+    requireAllIntervals: requireAll,
+    reason: confirmed
+      ? `RSI+MACD exit confirmed on ${successful.filter((entry) => entry.confirmed).map((entry) => entry.interval).join(", ")}`
+      : `RSI+MACD exit not confirmed on ${successful.map((entry) => entry.interval).join(", ")}`,
     intervals: results,
   };
 }
